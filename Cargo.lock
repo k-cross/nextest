@@ -371,6 +371,7 @@ dependencies = [
  "serde_json",
  "swrite",
  "thiserror 2.0.27",
+ "tracing-subscriber",
 ]
 
 [[package]]
