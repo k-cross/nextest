@@ -86,10 +86,10 @@ pub(crate) struct ListedTestFilter {
 }
 
 impl ListedTestFilter {
-    pub(crate) fn to_test_case(&self) -> UnfilteredTestCase {
+    pub(crate) fn into_test_case(self) -> UnfilteredTestCase {
         UnfilteredTestCase {
-            name: self.name.clone(),
-            kind: self.kind.clone(),
+            name: self.name,
+            kind: self.kind,
             ignored: self.ignored,
         }
     }
@@ -336,8 +336,7 @@ fn append_section(buf: &mut String, name: &str, output: Option<&ChildSingleOutpu
 
 /// Writes `value` as one line of JSON and flushes it.
 pub(crate) fn write_json_line(writer: &mut dyn WriteStr, value: &impl Serialize) -> Result<()> {
-    let json = serde_json::to_string(value)
-        .map_err(|error| ExpectedError::ResultSerializeError { error })?;
+    let json = serde_json::to_string(value)?;
     writer
         .write_str(&json)
         .and_then(|()| writer.write_str("\n"))

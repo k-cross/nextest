@@ -15,13 +15,13 @@ use nextest_filtering::{
 /// so the set of valid group names must be known before one is compiled.
 pub fn parse_filtersets(
     pcx: &ParseContext<'_>,
-    inputs: &[String],
+    inputs: &[impl AsRef<str>],
     kind: FiltersetKind,
     known_groups: &KnownGroups,
 ) -> Result<Vec<Filterset>, Vec<FiltersetParseErrors>> {
     let (filtersets, all_errors): (Vec<_>, Vec<_>) = inputs
         .iter()
-        .map(|input| Filterset::parse(input.clone(), pcx, kind, known_groups))
+        .map(|input| Filterset::parse(input.as_ref().to_owned(), pcx, kind, known_groups))
         .partition_result();
 
     if all_errors.is_empty() {
@@ -45,20 +45,20 @@ mod tests {
     #[test]
     fn valid_filtersets_parse_in_order() {
         let pcx = ParseContext::without_graph();
-        let inputs = vec!["all()".to_owned(), "test(foo)".to_owned()];
-        let filtersets = parse_filtersets(&pcx, &inputs, FiltersetKind::Test, &no_groups())
-            .expect("both filtersets are valid");
+        let filtersets = parse_filtersets(
+            &pcx,
+            &["all()", "test(foo)"],
+            FiltersetKind::Test,
+            &no_groups(),
+        )
+        .expect("both filtersets are valid");
         assert_eq!(filtersets.len(), 2);
     }
 
     #[test]
     fn every_invalid_filterset_is_reported() {
         let pcx = ParseContext::without_graph();
-        let inputs = vec![
-            "test(".to_owned(),
-            "all()".to_owned(),
-            "nonsense_predicate(foo)".to_owned(),
-        ];
+        let inputs = ["test(", "all()", "nonsense_predicate(foo)"];
         let all_errors = parse_filtersets(&pcx, &inputs, FiltersetKind::Test, &no_groups())
             .expect_err("two of the filtersets are invalid");
         assert_eq!(

@@ -23,8 +23,8 @@ use crate::{
 use nextest_session::{
     FilterBound, InputHandlerKind, NextestExitCode, NextestRunMode, Reporter, ReporterBuilder,
     ReporterEvent, ReporterOutput, RunIgnored, ShowTerminalProgress, SignalHandlerKind,
-    StructuredReporter, TestFilter, TestFilterPatterns, TestRunnerBuilder, WriteStr,
-    errors::ExecuteError, events::TestEventKind, run_to_completion,
+    StructuredReporter, TestCaseName, TestFilter, TestFilterPatterns, TestRunnerBuilder, WriteStr,
+    events::TestEventKind, run_to_completion,
 };
 use std::io::{self, BufWriter};
 
@@ -38,13 +38,15 @@ pub(crate) enum TestSelection {
     Named(String),
 }
 
-impl TestSelection {
-    fn test_name(&self) -> &str {
-        match self {
-            Self::Listed(listed) => listed.name.as_str(),
-            Self::Named(name) => name,
-        }
-    }
+fn exact_test_filter(test_name: String) -> Result<TestFilter> {
+    let mut patterns = TestFilterPatterns::default();
+    patterns.add_exact_pattern(test_name);
+    Ok(TestFilter::new(
+        NextestRunMode::Test,
+        RunIgnored::Default,
+        patterns,
+        Vec::new(),
+    )?)
 }
 
 /// Runs one test, writing its result as the JSON Buck2's `parse_test_result`
@@ -56,44 +58,45 @@ pub(crate) fn run_one(
     writer: &mut dyn WriteStr,
 ) -> Result<i32> {
     let config = cx.load_config()?;
-    let early_profile = cx.load_profile(&config)?;
-    let profile = cx.evaluate_profile(early_profile);
+    let profile = cx.load_profile(&config)?;
     let ctx = cx.session_context();
-    let test_name = selection.test_name();
 
-    let mut patterns = TestFilterPatterns::new(Vec::new());
-    patterns.add_exact_pattern(test_name.to_owned());
-
-    let filter = TestFilter::new(
-        NextestRunMode::Test,
-        RunIgnored::Default,
-        patterns,
-        Vec::new(),
-    )
-    .map_err(|error| ExpectedError::TestFilterBuildError { error })?;
-
-    let session = match &selection {
-        TestSelection::Listed(listed) => cx.build_session_with_known_test(
-            &ctx,
-            &profile,
-            &filter,
-            FilterBound::All,
-            listed.to_test_case(),
-        )?,
-        TestSelection::Named(_) => cx.build_session(&ctx, &profile, &filter, FilterBound::All)?,
+    let (target_name, session) = match selection {
+        TestSelection::Listed(listed) => {
+            let target_name = listed.name.clone();
+            let filter = exact_test_filter(target_name.as_str().to_owned())?;
+            let session = cx.build_session_with_known_test(
+                &ctx,
+                &profile,
+                &filter,
+                FilterBound::All,
+                listed.into_test_case(),
+            )?;
+            (target_name, session)
+        }
+        TestSelection::Named(name) => {
+            let target_name = TestCaseName::new(&name);
+            let filter = exact_test_filter(name)?;
+            let session = cx.build_session(&ctx, &profile, &filter, FilterBound::All)?;
+            (target_name, session)
+        }
     };
 
-    let runner = session
-        .build_runner(
-            TestRunnerBuilder::default(),
-            cli_args,
-            SignalHandlerKind::Standard,
-            InputHandlerKind::Noop,
-        )
-        .map_err(|error| ExpectedError::TestRunnerBuildError { error })?;
+    let mut runner_builder = TestRunnerBuilder::default();
+    runner_builder.set_reserve_stdout(true);
+
+    let runner = session.build_runner(
+        runner_builder,
+        cli_args,
+        SignalHandlerKind::Standard,
+        InputHandlerKind::Noop,
+    )?;
 
     let mut plain_stderr = BufWriter::new(io::stderr());
-    let reporter: Reporter<'_> = ReporterBuilder::default().build(
+    let mut reporter_builder = ReporterBuilder::default();
+    reporter_builder.set_disable_junit(true);
+
+    let reporter: Reporter<'_> = reporter_builder.build(
         session.test_list(),
         &profile,
         ShowTerminalProgress::No,
@@ -106,25 +109,21 @@ pub(crate) fn run_one(
 
     let mut result: Option<TestResult> = None;
     let executed = run_to_completion(runner, reporter, false, |event| {
-        capture(&cx.label, test_name, event, &mut result);
+        capture(&cx.label, target_name.as_str(), event, &mut result);
     })
-    .map_err(|error| match error {
-        ExecuteError::ConfigureHandleInheritance(error) => {
-            ExpectedError::ConfigureHandleInheritanceError { error }
-        }
-        ExecuteError::Execute(error) => ExpectedError::TestRunExecuteError { error },
-    })?;
+    .map_err(ExpectedError::from_execute)?;
 
     let Some(result) = result else {
+        let test_name = target_name.to_string();
         return Err(match executed.cancel_reason() {
             Some(reason) => ExpectedError::RunCancelled {
                 label: cx.label.clone(),
-                test_name: test_name.to_owned(),
+                test_name,
                 reason,
             },
             None => ExpectedError::TestNotFound {
                 label: cx.label.clone(),
-                test_name: test_name.to_owned(),
+                test_name,
             },
         });
     };

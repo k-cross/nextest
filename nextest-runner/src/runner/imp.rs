@@ -268,6 +268,7 @@ pub struct TestRunnerBuilder {
     stress_condition: Option<StressCondition>,
     interceptor: Interceptor,
     expected_outstanding: Option<BTreeSet<OwnedTestInstanceId>>,
+    reserve_stdout: bool,
 }
 
 impl TestRunnerBuilder {
@@ -335,6 +336,16 @@ impl TestRunnerBuilder {
         self
     }
 
+    /// Set to true if the caller writes its own data to standard output.
+    ///
+    /// Setup scripts then have their standard output captured regardless of
+    /// `capture-stdout`, rather than inheriting it. This has no effect with
+    /// [`CaptureStrategy::None`].
+    pub fn set_reserve_stdout(&mut self, reserve_stdout: bool) -> &mut Self {
+        self.reserve_stdout = reserve_stdout;
+        self
+    }
+
     /// Creates a new test runner.
     ///
     /// `run_id` identifies this invocation. The caller should generate it via
@@ -391,6 +402,7 @@ impl TestRunnerBuilder {
                 stress_condition: self.stress_condition,
                 interceptor: self.interceptor,
                 expected_outstanding: self.expected_outstanding,
+                reserve_stdout: self.reserve_stdout,
                 version_env_vars,
                 runtime,
             },
@@ -568,6 +580,7 @@ struct TestRunnerInner<'a> {
     stress_condition: Option<StressCondition>,
     interceptor: Interceptor,
     expected_outstanding: Option<BTreeSet<OwnedTestInstanceId>>,
+    reserve_stdout: bool,
     version_env_vars: VersionEnvVars,
     runtime: Runtime,
 }
@@ -615,6 +628,7 @@ impl<'a> TestRunnerInner<'a> {
             self.force_retries,
             self.force_flaky_result,
             self.interceptor.clone(),
+            self.reserve_stdout,
             self.version_env_vars.clone(),
         );
 

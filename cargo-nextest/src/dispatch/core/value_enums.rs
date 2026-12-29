@@ -130,13 +130,13 @@ pub(crate) enum NoTestsBehaviorOpt {
     Fail,
 }
 
-impl From<NoTestsBehaviorOpt> for NoTestsBehavior {
-    fn from(opt: NoTestsBehaviorOpt) -> Self {
-        match opt {
-            NoTestsBehaviorOpt::Auto => Self::Auto,
-            NoTestsBehaviorOpt::Pass => Self::Pass,
-            NoTestsBehaviorOpt::Warn => Self::Warn,
-            NoTestsBehaviorOpt::Fail => Self::Fail,
+impl NoTestsBehaviorOpt {
+    pub(crate) fn to_no_tests_behavior(self) -> NoTestsBehavior {
+        match self {
+            Self::Auto => NoTestsBehavior::Auto,
+            Self::Pass => NoTestsBehavior::Pass,
+            Self::Warn => NoTestsBehavior::Warn,
+            Self::Fail => NoTestsBehavior::Fail,
         }
     }
 }

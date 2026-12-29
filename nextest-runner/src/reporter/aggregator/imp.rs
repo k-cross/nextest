@@ -18,10 +18,15 @@ pub(crate) struct EventAggregator<'cfg> {
 }
 
 impl<'cfg> EventAggregator<'cfg> {
-    pub(crate) fn new(mode: NextestRunMode, profile: &EvaluatableProfile<'cfg>) -> Self {
+    pub(crate) fn new(
+        mode: NextestRunMode,
+        profile: &EvaluatableProfile<'cfg>,
+        disable_junit: bool,
+    ) -> Self {
+        let junit_config = if disable_junit { None } else { profile.junit() };
         Self {
             store_dir: profile.store_dir().to_owned(),
-            junit: profile.junit().map(|cfg| MetadataJunit::new(mode, cfg)),
+            junit: junit_config.map(|cfg| MetadataJunit::new(mode, cfg)),
         }
     }
 

@@ -9,6 +9,7 @@ use camino::Utf8PathBuf;
 use clap::{ArgAction, Args};
 use guppy::graph::PackageGraph;
 use iddqd::IdOrdMap;
+use nextest_filtering::Filterset;
 use nextest_runner::{
     cargo_config::EnvironmentMap,
     config::core::{EvaluatableProfile, get_num_cpus},
@@ -151,7 +152,7 @@ impl TestBuildFilter {
     pub(crate) fn make_test_filter(
         &self,
         mode: NextestRunMode,
-        filter_exprs: Vec<nextest_filtering::Filterset>,
+        filter_exprs: Vec<Filterset>,
     ) -> Result<TestFilterWithCaptureOpts> {
         // Merge the test binary args into the patterns.
         let mut run_ignored = self.run_ignored.map(Into::into);

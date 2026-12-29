@@ -3,7 +3,11 @@
 
 use buck2_nextest::App;
 use clap::Parser;
-use std::io::{self, BufWriter};
+use std::{
+    env,
+    io::{self, BufWriter},
+    process::ExitCode,
+};
 use tracing_subscriber::{
     Layer,
     filter::{LevelFilter, Targets},
@@ -18,15 +22,13 @@ use tracing_subscriber::{
 /// dropped silently. Buck2 reads this process's stdout for the result JSON,
 /// so the logs go to stderr, which Buck2 shows with the test's own output.
 fn init_logging() {
-    let targets = match std::env::var("NEXTEST_LOG") {
-        Ok(filter) if !filter.is_empty() => match filter.parse::<Targets>() {
-            Ok(targets) => targets,
-            Err(error) => {
-                eprintln!("ignoring NEXTEST_LOG, which could not be parsed: {error}");
-                Targets::new().with_default(LevelFilter::INFO)
-            }
-        },
-        _ => Targets::new().with_default(LevelFilter::INFO),
+    let default_targets = || Targets::new().with_default(LevelFilter::INFO);
+    let targets = match env::var("NEXTEST_LOG") {
+        Ok(filter) if !filter.is_empty() => filter.parse::<Targets>().unwrap_or_else(|error| {
+            eprintln!("ignoring NEXTEST_LOG, which could not be parsed: {error}");
+            default_targets()
+        }),
+        _ => default_targets(),
     };
 
     tracing_subscriber::registry()
@@ -40,19 +42,22 @@ fn init_logging() {
         .init();
 }
 
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     init_logging();
-    let cli_args: Vec<String> = std::env::args().collect();
-    let app = App::parse();
+    let cli_args: Vec<String> = env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let app = App::parse_from(&cli_args);
 
     let mut writer = BufWriter::new(io::stdout());
 
-    match app.exec(&mut writer, cli_args) {
-        Ok(code) => std::process::ExitCode::from(code as u8),
+    let code = match app.exec(&mut writer, cli_args) {
+        Ok(code) => code,
         Err(error) => {
             let code = error.exit_code();
-            eprintln!("{:?}", miette::Report::new(error));
-            std::process::ExitCode::from(code as u8)
+            eprint!("{}", error.render());
+            code
         }
-    }
+    };
+    ExitCode::from(code as u8)
 }

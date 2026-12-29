@@ -76,6 +76,10 @@ struct Fixture {
 impl Fixture {
     /// Builds a project root whose `.config/nextest.toml` is `config`.
     fn new(config: &str) -> Self {
+        Self::with_rustc_args(config, &[])
+    }
+
+    fn with_rustc_args(config: &str, rustc_args: &[&str]) -> Self {
         let dir = Utf8TempDir::new().expect("a temporary directory");
         let root = dir.path().to_owned();
 
@@ -87,9 +91,9 @@ impl Fixture {
         std::fs::write(&source, HARNESS_SOURCE).expect("the harness source is written");
 
         let program = root.join(format!("harness{}", std::env::consts::EXE_SUFFIX));
-        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
-        let output = Command::new(rustc)
-            .args(["--edition", "2021", "--test"])
+        let output = Command::new(rustc())
+            .args(["--edition=2024", "--test"])
+            .args(rustc_args)
             .arg(&source)
             .arg("-o")
             .arg(&program)
@@ -109,16 +113,26 @@ impl Fixture {
         }
     }
 
+    /// Replaces `.config/nextest.toml` inside this project root.
+    fn write_config(&self, config: &str) {
+        std::fs::write(self.root.join(".config/nextest.toml"), config)
+            .expect("the config is written");
+    }
+
     /// Runs the binary in this project root.
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_buck2-nextest"))
+        self.command(args).output().expect("buck2-nextest runs")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_buck2-nextest"));
+        command
             .current_dir(&self.root)
             .args(args)
             .args(["--label", LABEL, "--program", self.program.as_str()])
             .env_remove("NEXTEST_PROFILE")
-            .env("BUCK2_NEXTEST_FLAKY_MARKER", self.root.join("flaky.marker"))
-            .output()
-            .expect("buck2-nextest runs")
+            .env("BUCK2_NEXTEST_FLAKY_MARKER", self.root.join("flaky.marker"));
+        command
     }
 
     /// Lists the harness, returning the parsed JSON.
@@ -206,6 +220,31 @@ const LABEL: &str = "root//app:harness";
 
 /// The default configuration: no retries, so a flaky test simply fails.
 const PLAIN_CONFIG: &str = "[profile.default]\n";
+
+fn rustc() -> String {
+    std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned())
+}
+
+#[cfg(unix)]
+fn rustc_target_libdir() -> String {
+    let output = Command::new(rustc())
+        .arg("--print=target-libdir")
+        .output()
+        .expect("rustc runs");
+    assert!(output.status.success(), "rustc prints the libdir");
+    let stdout = String::from_utf8(output.stdout).expect("the libdir is UTF-8");
+    stdout.trim_end().to_owned()
+}
+
+/// Cargo and nextest put the libdir on these when running this test, which
+/// would hide a missing one.
+#[cfg(unix)]
+fn without_dylib_paths(command: &mut Command) -> &mut Command {
+    command
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+}
 
 fn parse(output: &Output) -> Vec<Value> {
     let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
@@ -690,13 +729,15 @@ fn an_explicit_project_root_overrides_the_walk() {
 #[test]
 fn a_relative_program_resolves_against_the_project_root() {
     let fixture = Fixture::new(PLAIN_CONFIG);
+    let subdir = fixture.root.join("subdir");
+    std::fs::create_dir(&subdir).expect("the subdirectory is created");
     let relative = fixture
         .program
         .strip_prefix(&fixture.root)
         .expect("the program is inside the project root");
 
     let output = Command::new(env!("CARGO_BIN_EXE_buck2-nextest"))
-        .current_dir(&fixture.root)
+        .current_dir(&subdir)
         .args(["list", "--label", LABEL])
         .arg("--program")
         .arg(Utf8Path::new(relative))
@@ -710,6 +751,168 @@ fn a_relative_program_resolves_against_the_project_root() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(parse(&output).len(), 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_setup_script_enabled_in_the_config_leaves_the_result_json_intact() {
+    let fixture = Fixture::new(
+        r#"
+experimental = ["setup-scripts"]
+
+[scripts.setup.noisy]
+command = ["sh", "-c", "echo noise; echo BUCK2_NEXTEST_TARGET_ENV=from=the=target >> $NEXTEST_ENV"]
+
+[[profile.default.scripts]]
+filter = "all()"
+setup = "noisy"
+"#,
+    );
+    let (result, code) = fixture.run_test("tests::reads_target_env", &[]);
+
+    assert_eq!(string(&result, "status"), "PASS", "{result}");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn config_errors_say_what_is_wrong() {
+    let cases = [
+        (
+            "[[profile.default.overrides]]\nfilter = 'package(foo)'\nretries = 1\n",
+            NextestExitCode::SETUP_ERROR,
+            &[
+                "failed to parse profile.default.overrides at index 0",
+                "predicate requires a Cargo package graph",
+            ][..],
+        ),
+        (
+            "[[profile.default.overrides]]\nfilter = 'all()'\ntest-group = 'missing'\n",
+            NextestExitCode::SETUP_ERROR,
+            &["group `missing` in overrides for profile `default`"][..],
+        ),
+        (
+            "experimental = ['setup-scripts']\n\
+             [[profile.default.scripts]]\nfilter = 'all()'\nsetup = 'missing'\n",
+            NextestExitCode::SETUP_ERROR,
+            &["script `missing` specified within profile `default`"][..],
+        ),
+        (
+            "experimental = ['missing']\n",
+            NextestExitCode::SETUP_ERROR,
+            &["unknown experimental features defined: missing"][..],
+        ),
+        (
+            "[scripts.setup.unenabled]\ncommand = ['echo', 'hi']\n",
+            NextestExitCode::EXPERIMENTAL_FEATURE_NOT_ENABLED,
+            &["experimental features used but not enabled: setup-scripts"][..],
+        ),
+    ];
+
+    let fixture = Fixture::new(PLAIN_CONFIG);
+    for (config, expected_code, expected) in cases {
+        fixture.write_config(config);
+        let output = fixture.run(&["list"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(
+            output.stdout.is_empty(),
+            "nothing is listed for config:\n{config}"
+        );
+        assert_eq!(
+            exit_code(&output),
+            expected_code,
+            "exit code for config:\n{config}\nstderr was:\n{stderr}"
+        );
+        for message in expected {
+            assert!(
+                stderr.contains(message),
+                "`{message}` is reported for config:\n{config}\nstderr was:\n{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_configured_junit_report_is_not_written() {
+    let fixture = Fixture::new("[profile.default.junit]\npath = 'junit.xml'\n");
+    let (result, code) = fixture.run_test("tests::passes", &[]);
+
+    assert_eq!(string(&result, "status"), "PASS");
+    assert_eq!(code, 0);
+    assert!(
+        !fixture.root.join("target").exists(),
+        "no store directory is created"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dynamically_linked_test_finds_the_standard_library() {
+    let fixture = Fixture::with_rustc_args(PLAIN_CONFIG, &["-Cprefer-dynamic"]);
+    let libdir = rustc_target_libdir();
+    let libdir_file = fixture.root.join("rustc_libdir.txt");
+    std::fs::write(&libdir_file, format!("{libdir}\n")).expect("the libdir file is written");
+    std::os::unix::fs::symlink(&libdir, fixture.root.join("libdir"))
+        .expect("the libdir is linked into the project root");
+
+    for args in [
+        ["--rustc-libdir", libdir.as_str()],
+        ["--rustc-libdir", "libdir"],
+        ["--rustc-libdir-file", libdir_file.as_str()],
+        ["--rustc-libdir-file", "rustc_libdir.txt"],
+    ] {
+        let mut listing_command = fixture.command(&["list"]);
+        let listing = without_dylib_paths(listing_command.args(args))
+            .output()
+            .expect("buck2-nextest runs");
+        let stderr = String::from_utf8_lossy(&listing.stderr);
+        assert!(
+            listing.status.success(),
+            "listing succeeds with {args:?}:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("failed to detect the rustc libdir"),
+            "the libdir is known with {args:?}:\n{stderr}"
+        );
+
+        let mut run_command = fixture.command(&["run", "--test-name", "tests::passes"]);
+        let run = without_dylib_paths(run_command.args(args))
+            .output()
+            .expect("buck2-nextest runs");
+        let (result, code) = single_result(&run);
+        assert_eq!(string(&result, "status"), "PASS", "with {args:?}: {result}");
+        assert_eq!(code, 0, "with {args:?}");
+    }
+}
+
+#[test]
+fn a_missing_libdir_is_reported_unless_it_is_not_needed() {
+    let fixture = Fixture::new(PLAIN_CONFIG);
+    for (args, expected) in [(&[][..], true), (&["--no-rustc-libdir"][..], false)] {
+        let output = fixture.run(&[&["list"], args].concat());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "with {args:?}:\n{stderr}");
+        assert_eq!(
+            stderr.contains("failed to detect the rustc libdir"),
+            expected,
+            "with {args:?}:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_libdir_file_is_an_error() {
+    let fixture = Fixture::new(PLAIN_CONFIG);
+    let output = fixture.run(&["list", "--rustc-libdir-file", "missing.txt"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(exit_code(&output), NextestExitCode::SETUP_ERROR, "{stderr}");
+    assert!(output.stdout.is_empty(), "nothing is listed");
+    assert!(
+        stderr.contains("failed to read the rustc libdir") && stderr.contains("missing.txt"),
+        "the file is named:\n{stderr}"
+    );
 }
 
 /// An ignored configuration key reaches the user rather than being dropped.

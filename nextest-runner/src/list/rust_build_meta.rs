@@ -5,7 +5,7 @@ use crate::{
     errors::RustBuildMetaParseError,
     helpers::convert_rel_path_to_main_sep,
     list::{BinaryListState, RustNonTestBinaries, TestListState},
-    platform::{BuildPlatforms, TargetPlatform},
+    platform::{BuildPlatforms, PlatformLibdir, TargetPlatform},
     reuse_build::PathMapper,
 };
 use camino::Utf8PathBuf;
@@ -13,6 +13,7 @@ use itertools::Itertools;
 use nextest_metadata::{BuildPlatformsSummary, BuildScriptInfoSummary, RustBuildMetaSummary};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    iter,
     marker::PhantomData,
 };
 use tracing::warn;
@@ -150,21 +151,15 @@ impl RustBuildMeta<TestListState> {
         //
         // We could be smarter here and only add the host libdir for host binaries and the target
         // libdir for target binaries, but it's simpler to just add both for now.
-        let libdirs = self
-            .build_platforms
-            .host
-            .libdir
-            .as_path()
-            .into_iter()
-            .chain(
-                self.build_platforms
-                    .target
-                    .as_ref()
-                    .and_then(|target| target.libdir.as_path()),
-            )
+        let platform_libdirs = || {
+            let target = self.build_platforms.target.as_ref();
+            iter::once(&self.build_platforms.host.libdir).chain(target.map(|target| &target.libdir))
+        };
+        let libdirs = platform_libdirs()
+            .filter_map(|libdir| libdir.as_path())
             .map(|libdir| libdir.to_path_buf())
             .collect::<Vec<_>>();
-        if libdirs.is_empty() {
+        if libdirs.is_empty() && !platform_libdirs().all(PlatformLibdir::is_not_needed) {
             warn!("failed to detect the rustc libdir, may fail to list or run tests");
         }
 

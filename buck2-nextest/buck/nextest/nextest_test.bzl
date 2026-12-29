@@ -29,15 +29,14 @@ this rule never reaches an external test runner, and every other target is
 untouched.
 """
 
-load("@prelude//decls:rust_rules.bzl", _prelude_rust_test = "rust_test")
+load("@prelude//rust:rust_binary.bzl", _prelude_rust_test = "rust_test")
+load("@prelude//rust:rust_toolchain.bzl", "RustToolchainInfo")
 load(":nextest_toolchain.bzl", "NextestToolchainInfo")
 
 def _parse_test_listing(listing_content: str) -> list[dict[str, str]]:
     # `buck2-nextest list` writes a JSON array of {"name", "filter"}, plus
-    # {"status", "message"} on ignored tests. Empty output means the listing
-    # failed, and Buck2 reports that itself.
-    if not listing_content.strip():
-        return []
+    # {"status", "message"} on ignored tests. A target without tests is still
+    # `[]`, so empty output is an error rather than an empty listing.
     return json.decode(listing_content)
 
 def _parse_test_result(stdout: str, stderr: str, exit_code: int) -> list[dict]:
@@ -51,6 +50,36 @@ def _parse_test_result(stdout: str, stderr: str, exit_code: int) -> list[dict]:
     if not stdout.strip():
         return []
     return json.decode(stdout)
+
+def _rustc_libdir_args(ctx: AnalysisContext) -> list[typing.Any]:
+    """Names the standard library directory of the toolchain that built the test."""
+    toolchain = ctx.attrs._rust_toolchain[RustToolchainInfo]
+    triple = toolchain.rustc_target_triple
+
+    # Buck2 links and locates an explicit standard library like any other
+    # dependency, so there is no directory to add.
+    if toolchain.explicit_sysroot_deps != None:
+        return ["--no-rustc-libdir"]
+
+    if toolchain.sysroot_path != None and triple != None:
+        libdir = "lib/rustlib/{}/lib".format(triple)
+        return ["--rustc-libdir", toolchain.sysroot_path.project(libdir)]
+
+    command = cmd_args(toolchain.compiler)
+    env = dict(toolchain.rustc_env)
+    if toolchain.sysroot_path != None:
+        command.add(cmd_args(toolchain.sysroot_path, format = "--sysroot={}"))
+    if triple != None:
+        command.add("--target={}".format(triple))
+    if toolchain.rust_target_path != None:
+        command.add("-Zunstable-options")
+        env["RUSTC_BOOTSTRAP"] = "1"
+        env["RUST_TARGET_PATH"] = toolchain.rust_target_path[DefaultInfo].default_outputs[0]
+
+    libdir_file = ctx.actions.declare_output("rustc_libdir.txt")
+    command.add(cmd_args(libdir_file.as_output(), format = "--print=target-libdir={}"))
+    ctx.actions.run(command, category = "nextest_rustc_libdir", env = env)
+    return ["--rustc-libdir-file", libdir_file]
 
 def _nextest_test_impl(ctx: AnalysisContext) -> list[Provider]:
     # Everything the prelude rule produces is kept except the provider that
@@ -95,6 +124,7 @@ def _nextest_test_impl(ctx: AnalysisContext) -> list[Provider]:
         common += ["--profile", toolchain.profile]
     if toolchain.config_file != None:
         common += ["--config-file", toolchain.config_file]
+    common += _rustc_libdir_args(ctx)
 
     providers.append(InternalRunnerTestInfo(
         # Carried through so that `[test] use_internal_runner = rust` still

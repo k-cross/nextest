@@ -1,6 +1,8 @@
 // Copyright (c) The nextest Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+#![warn(missing_docs)]
+
 //! A nextest client for Buck2's internal test runner.
 //!
 //! Buck2 discovers, schedules, and caches tests; nextest executes them. A rule

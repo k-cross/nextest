@@ -7,6 +7,8 @@
 //! in this example, and this one carries the environment and artifact plumbing
 //! that the unit test binary does not.
 
+use std::{env, path::PathBuf};
+
 #[test]
 fn add_across_crates() {
     assert_eq!(demo::add(20, 22), 42);
@@ -44,9 +46,9 @@ fn nextest_names_directories_absolutely() {
 }
 
 /// Reads an environment variable nextest sets, checking it is an absolute path.
-fn absolute_var(name: &str) -> std::path::PathBuf {
-    let value = std::env::var(name).unwrap_or_else(|error| panic!("{name} is set: {error}"));
-    let path = std::path::PathBuf::from(&value);
+fn absolute_var(name: &str) -> PathBuf {
+    let value = env::var(name).unwrap_or_else(|error| panic!("{name} is set: {error}"));
+    let path = PathBuf::from(&value);
     assert!(path.is_absolute(), "{name} is absolute, got `{value}`");
     path
 }

@@ -54,10 +54,11 @@ hands them over; it does not implement an interface for nextest to call.
 
 In order:
 
-1. `NextestConfig::from_sources` loads configuration, taking a `ParseContext`.
-   `ParseContext::without_graph` exists for integrations with no Cargo package
-   graph; it disables the package-graph filterset predicates (`package()`,
-   `deps()`, `rdeps()`) and nothing else.
+1. `load_config` (or `VersionOnlyConfig::from_sources` paired with
+   `NextestConfig::from_sources` when evaluating version constraints) loads
+   configuration, taking a `ParseContext`. `ParseContext::without_graph` exists
+   for integrations with no Cargo package graph; it disables the package-graph
+   filterset predicates (`package()`, `deps()`, `rdeps()`) and nothing else.
 2. `EarlyProfile::apply_build_platforms` turns the profile into an
    `EvaluatableProfile`.
 3. `parse_filtersets` compiles filterset inputs against the profile's known

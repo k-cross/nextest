@@ -25,7 +25,7 @@ use nextest_runner::{
     signal::SignalHandlerKind,
     test_filter::TestFilter,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// A test list built from a build system's inputs, ready to write out or run.
 ///
@@ -90,18 +90,7 @@ impl<'a> TestSession<'a> {
         test_filter: &TestFilter,
         options: KnownTestListOptions<'_>,
     ) -> Result<Self, KnownTestsBuildError> {
-        let input_binary_ids: BTreeSet<&RustBinaryId> = inputs
-            .binary_list
-            .rust_binaries
-            .iter()
-            .map(|binary| &binary.id)
-            .collect();
-        let unexpected: Vec<RustBinaryId> = known_tests
-            .keys()
-            .filter(|binary_id| !input_binary_ids.contains(binary_id))
-            .cloned()
-            .collect();
-
+        let binary_list = inputs.binary_list.clone();
         let prepared = PreparedInputs::new(inputs, options.platform_filter)
             .map_err(SessionBuildError::from)?;
 
@@ -113,10 +102,18 @@ impl<'a> TestSession<'a> {
                 None => missing.push(artifact.binary_id),
             }
         }
-        if !missing.is_empty() || !unexpected.is_empty() {
+
+        // Any remaining entries in `known_tests` were either dropped by
+        // `platform_filter` (valid) or not in `binary_list` at all (unexpected).
+        if !known_tests.is_empty() {
+            for binary in &binary_list.rust_binaries {
+                known_tests.remove(&binary.id);
+            }
+        }
+        if !missing.is_empty() || !known_tests.is_empty() {
             return Err(KnownTestsBuildError::BinaryMismatch {
                 missing,
-                unexpected,
+                unexpected: known_tests.into_keys().collect(),
             });
         }
 
@@ -247,13 +244,11 @@ pub fn run_to_completion<'a>(
     no_capture: bool,
     mut observer: impl FnMut(&ReporterEvent<'a>) + Send,
 ) -> Result<ExecutedRun, ExecuteError> {
-    configure_handle_inheritance(no_capture).map_err(ExecuteError::ConfigureHandleInheritance)?;
-    let outcome = runner
-        .try_execute(|event| {
-            observer(&event);
-            reporter.report_event(event)
-        })
-        .map_err(ExecuteError::Execute)?;
+    configure_handle_inheritance(no_capture)?;
+    let outcome = runner.try_execute(|event| {
+        observer(&event);
+        reporter.report_event(event)
+    })?;
     let reporter_stats = reporter.finish();
     Ok(ExecutedRun {
         outcome,

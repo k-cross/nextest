@@ -24,7 +24,7 @@ use nextest_filtering::{FiltersetKind, ParseContext};
 use nextest_runner::{
     cargo_config::EnvironmentMap,
     config::{
-        core::{ConfigExperimental, VersionOnlyConfig},
+        core::{ConfigExperimental, EvaluatableProfile, VersionOnlyConfig},
         elements::{MaxFail, RetryPolicy, TestThreads},
     },
     errors::DisplayErrorChain,
@@ -51,11 +51,15 @@ use nextest_runner::{
     user_config::{UserConfigExperimental, elements::UiConfig},
 };
 use nextest_session::{
-    NoTestsBehavior, RunFailure, SessionContext, TestSession, errors::ExecuteError, final_outcome,
-    run_to_completion,
+    RunFailure, SessionContext, TestSession, errors::ExecuteError, final_outcome, run_to_completion,
 };
 use quick_junit::ReportUuid;
-use std::{collections::BTreeMap, io::IsTerminal, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::IsTerminal,
+    sync::Arc,
+    time::Duration,
+};
 use tracing::{debug, warn};
 
 /// Options for the run command.
@@ -901,7 +905,7 @@ impl App {
     pub(crate) fn build_test_session<'a>(
         &'a self,
         ctx: &'a SessionContext,
-        profile: &'a nextest_runner::config::core::EvaluatableProfile<'a>,
+        profile: &'a EvaluatableProfile<'a>,
         packages: &'a IdOrdMap<PackageInfo>,
         binary_list: Arc<BinaryList>,
         test_filter: &TestFilter,
@@ -991,8 +995,8 @@ impl App {
         let mode = kind.mode();
         let pcx = ParseContext::new(self.base.graph());
         let required_experimental = match kind {
-            RunKindOpts::Test { .. } => std::collections::BTreeSet::new(),
-            RunKindOpts::Bench { .. } => [ConfigExperimental::Benchmarks].into_iter().collect(),
+            RunKindOpts::Test { .. } => BTreeSet::new(),
+            RunKindOpts::Bench { .. } => BTreeSet::from([ConfigExperimental::Benchmarks]),
         };
         let (version_only_config, config) = self.base.load_config(&pcx, &required_experimental)?;
         let profile = self.base.load_profile(&config)?;
@@ -1079,7 +1083,7 @@ impl App {
             resolve_user_config(self.base.early_args.user_config_location())?;
 
         // The -R/--rerun option requires the record experimental feature to be enabled.
-        if matches!(kind, RunKindOpts::Test { rerun: Some(_), .. })
+        if kind.rerun().is_some()
             && !resolved_user_config.is_experimental_enabled(UserConfigExperimental::Record)
         {
             return Err(ExpectedError::ExperimentalFeatureNotEnabled {
@@ -1114,14 +1118,13 @@ impl App {
         };
         reporter_builder.set_verbose(self.base.output.verbose);
         let (rerun_state, expected_outstanding) = match kind.rerun() {
-            Some(RunIdOrRecordingSelector::RunId(selector)) => {
-                let (rerun_state, outstanding_tests) = self.resolve_rerun(selector)?;
-                let expected = outstanding_tests.expected_test_ids();
-                test_filter.set_outstanding_tests(outstanding_tests);
-                (Some(rerun_state), Some(expected))
-            }
-            Some(RunIdOrRecordingSelector::RecordingPath(path)) => {
-                let (rerun_state, outstanding_tests) = self.resolve_rerun_from_archive(path)?;
+            Some(selector) => {
+                let (rerun_state, outstanding_tests) = match selector {
+                    RunIdOrRecordingSelector::RunId(selector) => self.resolve_rerun(selector)?,
+                    RunIdOrRecordingSelector::RecordingPath(path) => {
+                        self.resolve_rerun_from_archive(path)?
+                    }
+                };
                 let expected = outstanding_tests.expected_test_ids();
                 test_filter.set_outstanding_tests(outstanding_tests);
                 (Some(rerun_state), Some(expected))
@@ -1308,7 +1311,8 @@ impl App {
         let result = final_outcome(
             mode,
             outcome,
-            kind.no_tests().map(NoTestsBehavior::from),
+            kind.no_tests()
+                .map(NoTestsBehaviorOpt::to_no_tests_behavior),
             outstanding_not_seen_count,
         )
         .map_err(|failure| run_failure_to_error(failure, rerun_available));

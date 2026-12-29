@@ -155,149 +155,135 @@ mod tests {
     }
 
     #[test]
-    fn no_tests_pass_succeeds() {
-        let outcome = make_single_run(0, 0, 0, 0);
-        let result = final_outcome(
-            NextestRunMode::Test,
-            outcome,
-            Some(NoTestsBehavior::Pass),
-            None,
-        );
-        assert!(result.is_ok(), "no-tests=pass should succeed");
-    }
+    fn final_outcome_matrix() {
+        struct Case {
+            description: &'static str,
+            outcome: RunOutcome,
+            no_tests: Option<NoTestsBehavior>,
+            outstanding: Option<usize>,
+            expected: Result<(), RunFailure>,
+        }
 
-    #[test]
-    fn no_tests_warn_succeeds() {
-        let outcome = make_single_run(0, 0, 0, 0);
-        let result = final_outcome(
-            NextestRunMode::Test,
-            outcome,
-            Some(NoTestsBehavior::Warn),
-            None,
-        );
-        assert!(result.is_ok(), "no-tests=warn should succeed");
-    }
+        let no_tests_run = make_single_run(0, 0, 0, 0);
+        let all_passed = make_single_run(5, 5, 5, 0);
+        let some_failed = make_single_run(5, 5, 3, 2);
 
-    #[test]
-    fn no_tests_fail_fails() {
-        let outcome = make_single_run(0, 0, 0, 0);
-        let result = final_outcome(
-            NextestRunMode::Test,
-            outcome,
-            Some(NoTestsBehavior::Fail),
-            None,
-        );
-        assert_eq!(
-            result,
-            Err(RunFailure::NoTestsRun {
-                mode: NextestRunMode::Test,
-                is_default: false,
-            }),
-            "no-tests=fail should fail"
-        );
-    }
+        let cases = [
+            Case {
+                description: "no-tests=pass succeeds",
+                outcome: no_tests_run,
+                no_tests: Some(NoTestsBehavior::Pass),
+                outstanding: None,
+                expected: Ok(()),
+            },
+            Case {
+                description: "no-tests=warn succeeds",
+                outcome: no_tests_run,
+                no_tests: Some(NoTestsBehavior::Warn),
+                outstanding: None,
+                expected: Ok(()),
+            },
+            Case {
+                description: "no-tests=fail fails",
+                outcome: no_tests_run,
+                no_tests: Some(NoTestsBehavior::Fail),
+                outstanding: None,
+                expected: Err(RunFailure::NoTestsRun {
+                    mode: NextestRunMode::Test,
+                    is_default: false,
+                }),
+            },
+            Case {
+                description: "no-tests=auto fails outside a rerun",
+                outcome: no_tests_run,
+                no_tests: Some(NoTestsBehavior::Auto),
+                outstanding: None,
+                expected: Err(RunFailure::NoTestsRun {
+                    mode: NextestRunMode::Test,
+                    is_default: false,
+                }),
+            },
+            Case {
+                description: "no-tests=auto reports outstanding tests on a rerun",
+                outcome: no_tests_run,
+                no_tests: Some(NoTestsBehavior::Auto),
+                outstanding: Some(5),
+                expected: Err(RunFailure::RerunTestsOutstanding { count: 5 }),
+            },
+            Case {
+                description: "no-tests=auto succeeds on a rerun with no outstanding tests",
+                outcome: no_tests_run,
+                no_tests: Some(NoTestsBehavior::Auto),
+                outstanding: Some(0),
+                expected: Ok(()),
+            },
+            Case {
+                description: "default fails outside a rerun with is_default: true",
+                outcome: no_tests_run,
+                no_tests: None,
+                outstanding: None,
+                expected: Err(RunFailure::NoTestsRun {
+                    mode: NextestRunMode::Test,
+                    is_default: true,
+                }),
+            },
+            Case {
+                description: "default reports outstanding tests on a rerun",
+                outcome: no_tests_run,
+                no_tests: None,
+                outstanding: Some(3),
+                expected: Err(RunFailure::RerunTestsOutstanding { count: 3 }),
+            },
+            Case {
+                description: "a passing run succeeds",
+                outcome: all_passed,
+                no_tests: None,
+                outstanding: None,
+                expected: Ok(()),
+            },
+            Case {
+                description: "a passing rerun with no outstanding tests succeeds",
+                outcome: all_passed,
+                no_tests: None,
+                outstanding: Some(0),
+                expected: Ok(()),
+            },
+            Case {
+                description: "a passing rerun with outstanding tests fails",
+                outcome: all_passed,
+                no_tests: None,
+                outstanding: Some(2),
+                expected: Err(RunFailure::RerunTestsOutstanding { count: 2 }),
+            },
+            Case {
+                description: "test failures fail the run",
+                outcome: some_failed,
+                no_tests: None,
+                outstanding: None,
+                expected: Err(RunFailure::TestRunFailed),
+            },
+            Case {
+                description: "test failures take precedence over outstanding tests",
+                outcome: some_failed,
+                no_tests: None,
+                outstanding: Some(10),
+                expected: Err(RunFailure::TestRunFailed),
+            },
+        ];
 
-    #[test]
-    fn no_tests_auto_fails_outside_a_rerun() {
-        let outcome = make_single_run(0, 0, 0, 0);
-        let result = final_outcome(
-            NextestRunMode::Test,
-            outcome,
-            Some(NoTestsBehavior::Auto),
-            None,
-        );
-        assert_eq!(
-            result,
-            Err(RunFailure::NoTestsRun {
-                mode: NextestRunMode::Test,
-                is_default: false,
-            }),
-            "no-tests=auto (not a rerun) should fail"
-        );
-    }
-
-    #[test]
-    fn no_tests_auto_defers_to_outstanding_on_a_rerun() {
-        let outcome = make_single_run(0, 0, 0, 0);
-        let result = final_outcome(
-            NextestRunMode::Test,
-            outcome,
-            Some(NoTestsBehavior::Auto),
-            Some(5),
-        );
-        assert_eq!(
-            result,
-            Err(RunFailure::RerunTestsOutstanding { count: 5 }),
-            "no-tests=auto (rerun with outstanding) should report outstanding tests"
-        );
-
-        let outcome = make_single_run(0, 0, 0, 0);
-        let result = final_outcome(
-            NextestRunMode::Test,
-            outcome,
-            Some(NoTestsBehavior::Auto),
-            Some(0),
-        );
-        assert!(
-            result.is_ok(),
-            "no-tests=auto (rerun, no outstanding) should succeed"
-        );
-    }
-
-    #[test]
-    fn the_default_matches_auto_but_reports_as_default() {
-        let outcome = make_single_run(0, 0, 0, 0);
-        let result = final_outcome(NextestRunMode::Test, outcome, None, None);
-        assert_eq!(
-            result,
-            Err(RunFailure::NoTestsRun {
-                mode: NextestRunMode::Test,
-                is_default: true,
-            }),
-            "the default (not a rerun) should fail with is_default: true"
-        );
-
-        let outcome = make_single_run(0, 0, 0, 0);
-        let result = final_outcome(NextestRunMode::Test, outcome, None, Some(3));
-        assert_eq!(
-            result,
-            Err(RunFailure::RerunTestsOutstanding { count: 3 }),
-            "the default (rerun with outstanding) should report outstanding tests"
-        );
-    }
-
-    #[test]
-    fn a_passing_run_succeeds() {
-        let outcome = make_single_run(5, 5, 5, 0);
-        let result = final_outcome(NextestRunMode::Test, outcome, None, None);
-        assert!(result.is_ok(), "all tests passed should succeed");
-
-        let result = final_outcome(NextestRunMode::Test, outcome, None, Some(0));
-        assert!(
-            result.is_ok(),
-            "all tests passed (rerun, no outstanding) should succeed"
-        );
-    }
-
-    #[test]
-    fn a_passing_rerun_with_outstanding_tests_fails() {
-        let outcome = make_single_run(5, 5, 5, 0);
-        let result = final_outcome(NextestRunMode::Test, outcome, None, Some(2));
-        assert_eq!(result, Err(RunFailure::RerunTestsOutstanding { count: 2 }),);
-    }
-
-    #[test]
-    fn test_failures_fail_the_run() {
-        let outcome = make_single_run(5, 5, 3, 2);
-        let result = final_outcome(NextestRunMode::Test, outcome, None, None);
-        assert_eq!(result, Err(RunFailure::TestRunFailed),);
-    }
-
-    #[test]
-    fn test_failures_take_precedence_over_outstanding_tests() {
-        let outcome = make_single_run(5, 5, 3, 2);
-        let result = final_outcome(NextestRunMode::Test, outcome, None, Some(10));
-        assert_eq!(result, Err(RunFailure::TestRunFailed),);
+        for case in cases {
+            assert_eq!(
+                final_outcome(
+                    NextestRunMode::Test,
+                    case.outcome,
+                    case.no_tests,
+                    case.outstanding,
+                ),
+                case.expected,
+                "{}",
+                case.description
+            );
+        }
     }
 
     #[test]

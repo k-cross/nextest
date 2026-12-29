@@ -9,7 +9,7 @@
 //! its `filter`.
 
 use crate::{
-    errors::{ExpectedError, Result},
+    errors::Result,
     output::{ListedTest, ListedTestFilter, display_name, preset_result, write_json_line},
     pipeline::Context,
 };
@@ -20,17 +20,15 @@ use nextest_session::{
 /// Lists the target's tests as the JSON Buck2's `parse_test_listing` reads.
 pub(crate) fn list(cx: &Context, writer: &mut dyn WriteStr) -> Result<()> {
     let config = cx.load_config()?;
-    let early_profile = cx.load_profile(&config)?;
-    let profile = cx.evaluate_profile(early_profile);
+    let profile = cx.load_profile(&config)?;
     let ctx = cx.session_context();
 
     let filter = TestFilter::new(
         NextestRunMode::Test,
         RunIgnored::All,
-        TestFilterPatterns::new(Vec::new()),
+        TestFilterPatterns::default(),
         Vec::new(),
-    )
-    .map_err(|error| ExpectedError::TestFilterBuildError { error })?;
+    )?;
 
     let session = cx.build_session(&ctx, &profile, &filter, FilterBound::DefaultSet)?;
 
@@ -51,8 +49,7 @@ pub(crate) fn list(cx: &Context, writer: &mut dyn WriteStr) -> Result<()> {
             let (status, message) = preset_result(&filter).unzip();
             Ok(ListedTest {
                 name: display_name(&cx.label, test.name),
-                filter: serde_json::to_string(&filter)
-                    .map_err(|error| ExpectedError::ResultSerializeError { error })?,
+                filter: serde_json::to_string(&filter)?,
                 status,
                 message,
             })

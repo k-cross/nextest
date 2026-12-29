@@ -11,33 +11,37 @@
 //! covers a single test binary -- so unlike a whole-run integration, there is
 //! exactly one of each to build here.
 
-use crate::errors::{ExpectedError, Result};
+use crate::errors::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use iddqd::IdOrdMap;
 use nextest_session::{
     BinaryList, BinaryListState, BuildPlatform, BuildPlatforms, PackageId, PackageInfo,
-    RustBinaryId, RustBuildMeta, RustTestBinary, RustTestBinaryKind, TestBinaryInvocation,
+    PlatformLibdir, RustBinaryId, RustBuildMeta, RustTestBinary, RustTestBinaryKind,
+    TestBinaryInvocation,
 };
 use semver::Version;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// The one test target this invocation is about, as the rule described it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct TargetInput<'a> {
     /// The target's label, e.g. `root//app/tests:zebra`.
     pub(crate) label: &'a str,
 
     /// The test binary to run.
-    pub(crate) program: &'a Utf8Path,
+    pub(crate) program: Utf8PathBuf,
 
     /// Arguments that belong before nextest's own, from the harness command.
-    pub(crate) leading_args: &'a [String],
+    pub(crate) leading_args: Vec<String>,
 
     /// The target's own environment, applied to the test process.
-    pub(crate) env: &'a BTreeMap<String, String>,
+    pub(crate) env: BTreeMap<String, String>,
 
     /// The directory Buck2 ran this action in, which is where the test runs.
-    pub(crate) cwd: &'a Utf8Path,
+    pub(crate) cwd: Utf8PathBuf,
+
+    /// The libdir of the toolchain that built the binary, if the rule gave one.
+    pub(crate) rustc_libdir: Option<PlatformLibdir>,
 }
 
 /// A [`BinaryList`] plus the package its binary refers to.
@@ -57,14 +61,13 @@ pub(crate) struct Buck2BinaryList {
 ///
 /// `project_root` is the directory a relative program path resolves against.
 pub(crate) fn to_binary_list(
-    input: &TargetInput<'_>,
+    input: TargetInput<'_>,
     project_root: &Utf8Path,
 ) -> Result<Buck2BinaryList> {
-    let build_platforms = BuildPlatforms::new_with_no_target().map_err(|error| {
-        ExpectedError::HostPlatformDetectError {
-            error: Box::new(error),
-        }
-    })?;
+    let mut build_platforms = BuildPlatforms::new_with_no_target()?;
+    if let Some(libdir) = input.rustc_libdir {
+        build_platforms.host.libdir = libdir;
+    }
 
     let name = target_name(input.label).to_owned();
     let package_id = PackageId::new(input.label.to_owned());
@@ -77,8 +80,8 @@ pub(crate) fn to_binary_list(
         name: name.clone(),
         build_platform: BuildPlatform::Target,
         invocation: TestBinaryInvocation {
-            leading_args: input.leading_args.to_vec(),
-            env: input.env.clone(),
+            leading_args: input.leading_args,
+            env: input.env,
         },
     };
 
@@ -87,7 +90,7 @@ pub(crate) fn to_binary_list(
         package_id,
         name,
         Version::new(0, 0, 0),
-        input.cwd.to_owned(),
+        input.cwd,
     ));
 
     let rust_build_meta: RustBuildMeta<BinaryListState> =
@@ -115,10 +118,10 @@ fn target_name(label: &str) -> &str {
     }
 }
 
-/// Resolves a possibly-relative program path against the project root.
-fn resolve_path(project_root: &Utf8Path, path: &Utf8Path) -> Utf8PathBuf {
+/// Resolves a possibly-relative path from Buck2 against the project root.
+pub(crate) fn resolve_path(project_root: &Utf8Path, path: Utf8PathBuf) -> Utf8PathBuf {
     if path.is_absolute() {
-        path.to_owned()
+        path
     } else {
         project_root.join(path)
     }
@@ -129,15 +132,14 @@ mod tests {
     use super::*;
 
     fn convert(label: &str, program: &str) -> Buck2BinaryList {
-        let args = vec!["--flag".to_owned()];
-        let env = BTreeMap::from([("ZEBRA".to_owned(), "stripes".to_owned())]);
         to_binary_list(
-            &TargetInput {
+            TargetInput {
                 label,
-                program: Utf8Path::new(program),
-                leading_args: &args,
-                env: &env,
-                cwd: Utf8Path::new("/project"),
+                program: Utf8PathBuf::from(program),
+                leading_args: vec!["--flag".to_owned()],
+                env: BTreeMap::from([("ZEBRA".to_owned(), "stripes".to_owned())]),
+                cwd: Utf8PathBuf::from("/project"),
+                rustc_libdir: None,
             },
             Utf8Path::new("/project"),
         )

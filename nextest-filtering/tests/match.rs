@@ -1280,7 +1280,6 @@ mod without_graph {
         Filterset, FiltersetKind, ParseContext,
         errors::{FiltersetParseErrors, ParseSingleError},
     };
-    use test_case::test_case;
 
     #[track_caller]
     fn parse_without_graph(input: &str) -> Result<Filterset, FiltersetParseErrors> {
@@ -1296,37 +1295,45 @@ mod without_graph {
     /// These predicates resolve against Cargo package metadata, which a
     /// non-Cargo orchestrator doesn't have. They must say so rather than
     /// silently matching nothing.
-    #[test_case("package(crate_a)" ; "package")]
-    #[test_case("deps(crate_a)" ; "deps")]
-    #[test_case("rdeps(crate_a)" ; "rdeps")]
-    fn package_graph_predicates_are_rejected(input: &str) {
-        let errors =
-            parse_without_graph(input).expect_err("package graph predicates need a package graph");
-        assert_eq!(errors.errors.len(), 1, "exactly one error: {errors:?}");
-        assert!(
-            matches!(
-                errors.errors[0],
-                ParseSingleError::PackageGraphUnavailable(_)
-            ),
-            "expected PackageGraphUnavailable, got {:?}",
-            errors.errors[0]
-        );
+    #[test]
+    fn package_graph_predicates_are_rejected() {
+        for input in ["package(crate_a)", "deps(crate_a)", "rdeps(crate_a)"] {
+            let errors = parse_without_graph(input)
+                .expect_err("package graph predicates need a package graph");
+            assert_eq!(
+                errors.errors.len(),
+                1,
+                "`{input}` produces one error: {errors:?}"
+            );
+            assert!(
+                matches!(
+                    errors.errors[0],
+                    ParseSingleError::PackageGraphUnavailable(_)
+                ),
+                "for `{input}`, expected PackageGraphUnavailable, got {:?}",
+                errors.errors[0]
+            );
+        }
     }
 
     /// Everything else compiles without a graph. In particular `binary()` and
     /// `binary_id()` must not be rejected just because no names are known.
-    #[test_case("test(foo)" ; "test")]
-    #[test_case("binary(my-binary)" ; "binary")]
-    #[test_case("binary_id(my-crate::my-binary)" ; "binary id")]
-    #[test_case("kind(lib)" ; "kind")]
-    #[test_case("platform(host)" ; "platform")]
-    #[test_case("all()" ; "all")]
-    #[test_case("none()" ; "none")]
-    #[test_case("test(foo) + binary(bar)" ; "union")]
-    #[test_case("test(foo) & !kind(test)" ; "intersection and negation")]
-    fn other_predicates_compile(input: &str) {
-        parse_without_graph(input)
-            .unwrap_or_else(|errors| panic!("`{input}` should compile: {errors:?}"));
+    #[test]
+    fn other_predicates_compile() {
+        for input in [
+            "test(foo)",
+            "binary(my-binary)",
+            "binary_id(my-crate::my-binary)",
+            "kind(lib)",
+            "platform(host)",
+            "all()",
+            "none()",
+            "test(foo) + binary(bar)",
+            "test(foo) & !kind(test)",
+        ] {
+            parse_without_graph(input)
+                .unwrap_or_else(|errors| panic!("`{input}` should compile: {errors:?}"));
+        }
     }
 
     /// A package graph predicate nested inside a larger expression is still

@@ -92,6 +92,7 @@ pub struct ReporterBuilder {
     no_output_indent: bool,
     max_progress_running: MaxProgressRunning,
     redactor: Redactor,
+    disable_junit: bool,
 }
 
 impl ReporterBuilder {
@@ -169,6 +170,12 @@ impl ReporterBuilder {
         self.redactor = redactor;
         self
     }
+
+    /// Set to true to not write a JUnit report, even if the profile configures one.
+    pub fn set_disable_junit(&mut self, disable_junit: bool) -> &mut Self {
+        self.disable_junit = disable_junit;
+        self
+    }
 }
 
 impl ReporterBuilder {
@@ -181,7 +188,7 @@ impl ReporterBuilder {
         output: ReporterOutput<'a>,
         structured_reporter: StructuredReporter<'a>,
     ) -> Reporter<'a> {
-        let aggregator = EventAggregator::new(test_list.mode(), profile);
+        let aggregator = EventAggregator::new(test_list.mode(), profile, self.disable_junit);
 
         let display_reporter = DisplayReporterBuilder {
             mode: test_list.mode(),

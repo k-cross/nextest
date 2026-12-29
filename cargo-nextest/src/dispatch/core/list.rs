@@ -17,6 +17,7 @@ use crate::{
 use clap::Args;
 use nextest_filtering::{FiltersetKind, ParseContext};
 use nextest_runner::{
+    config::elements::TestGroup,
     errors::WriteTestListError,
     pager::PagedOutput,
     reporter::ShowProgress,
@@ -178,7 +179,7 @@ impl App {
     pub(crate) fn exec_show_test_groups(
         &self,
         show_default: bool,
-        groups: Vec<nextest_runner::config::elements::TestGroup>,
+        groups: Vec<TestGroup>,
     ) -> Result<()> {
         let pcx = ParseContext::new(self.base.graph());
         let (version_only_config, config) = self.base.load_config(&pcx, &BTreeSet::new())?;

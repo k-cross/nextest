@@ -173,15 +173,14 @@ impl<'g> RustTestArtifact<'g> {
     /// all.
     fn prepend_build_dylib_paths(mut self, build_dylib_paths: &[Utf8PathBuf]) -> Self {
         let var = dylib_path_envvar();
-        let Some(suite_value) = self.invocation.env.get(var) else {
+        let Some(suite_value) = self.invocation.env.get_mut(var) else {
             return self;
         };
-        match join_dylib_paths(build_dylib_paths, std::env::split_paths(suite_value)) {
+        match join_dylib_paths(build_dylib_paths, std::env::split_paths(&*suite_value)) {
             Ok(joined) => {
-                let joined = joined
+                *suite_value = joined
                     .into_string()
                     .expect("joining UTF-8 paths produces UTF-8");
-                self.invocation.env.insert(var.to_owned(), joined);
             }
             Err(error) => {
                 warn!(
@@ -245,8 +244,11 @@ fn join_dylib_paths(
     std::env::join_paths(
         build_dylib_paths
             .iter()
-            .map(|path| path.clone().into_std_path_buf())
-            .chain(rest),
+            .map(|path| Cow::Borrowed(path.as_os_str()))
+            .chain(
+                rest.into_iter()
+                    .map(|path| Cow::Owned(path.into_os_string())),
+            ),
     )
 }
 
@@ -1538,8 +1540,7 @@ impl RustTestArtifact<'_> {
             lctx.workspace_root,
             &lctx.rust_build_meta.target_directory,
         );
-        cli.push(self.binary_path.as_str());
-        cli.extend(self.invocation.leading_args.iter().map(String::as_str));
+        cli.push_binary(&self.binary_path, &self.invocation);
 
         cli.extend(["--list", "--format", "terse"]);
         if ignored {
@@ -1779,13 +1780,7 @@ impl<'a> TestInstance<'a> {
     /// Returns the corresponding [`TestQuery`] for this `TestInstance`.
     pub fn to_test_query(&self) -> TestQuery<'a> {
         TestQuery {
-            binary_query: BinaryQuery {
-                package_id: &self.suite_info.package.id,
-                binary_id: &self.suite_info.binary_id,
-                kind: &self.suite_info.kind,
-                binary_name: &self.suite_info.binary_name,
-                platform: convert_build_platform(self.suite_info.build_platform),
-            },
+            binary_query: self.suite_info.to_binary_query(),
             test_name: self.name,
         }
     }
@@ -1857,14 +1852,7 @@ impl<'a> TestInstance<'a> {
             test_list.workspace_root(),
             &test_list.rust_build_meta().target_directory,
         );
-        cli.push(self.suite_info.binary_path.as_str());
-        cli.extend(
-            self.suite_info
-                .invocation
-                .leading_args
-                .iter()
-                .map(String::as_str),
-        );
+        cli.push_binary(&self.suite_info.binary_path, &self.suite_info.invocation);
 
         cli.extend(["--exact", self.name.as_str(), "--nocapture"]);
         if self.test_info.ignored {
@@ -1890,6 +1878,11 @@ struct TestCommandCli<'a> {
 }
 
 impl<'a> TestCommandCli<'a> {
+    fn push_binary(&mut self, binary_path: &'a Utf8Path, invocation: &'a TestBinaryInvocation) {
+        self.push(binary_path.as_str());
+        self.extend(invocation.leading_args.iter().map(String::as_str));
+    }
+
     fn apply_wrappers(
         &mut self,
         wrapper_script: Option<&'a WrapperScriptConfig>,

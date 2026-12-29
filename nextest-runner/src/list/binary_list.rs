@@ -39,7 +39,7 @@ pub struct RustTestBinary {
     /// Platform for which this binary was built.
     /// (Proc-macro tests are built for the host.)
     pub build_platform: BuildPlatform,
-    /// Invoked this binary using cargo or other system.
+    /// Extra details for invoking this binary.
     pub invocation: TestBinaryInvocation,
 }
 

@@ -13,7 +13,9 @@ Two rules, differing only in where the binary comes from:
 
 `config_file` is a source rather than a path for the same reason: naming the
 nextest configuration as an input is what lets it be found on a machine that
-only has what the action declared.
+only has what the action declared. If it is unset, `buck2-nextest` still reads
+`.config/nextest.toml` at the project root, but Buck2 doesn't track that file,
+so a cached listing is reused after it changes.
 """
 
 NextestToolchainInfo = provider(

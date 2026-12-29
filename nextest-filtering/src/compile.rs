@@ -12,8 +12,7 @@ use guppy::{
 };
 use miette::SourceSpan;
 use recursion::CollapsibleExt;
-use smol_str::SmolStr;
-use std::collections::HashSet;
+use std::{borrow::Borrow, collections::HashSet, hash::Hash};
 
 pub(crate) fn compile(
     expr: &ParsedExpr,
@@ -223,27 +222,28 @@ fn compile_set_def(
         ParsedLeaf::Kind(matcher, span) => FiltersetLeaf::Kind(matcher.clone(), *span),
         // Without a graph no binary names are known, so skip the "didn't
         // match" check rather than rejecting every name.
-        ParsedLeaf::Binary(matcher, span) => FiltersetLeaf::Binary(
-            match graph {
-                Some(graph) => expect_non_empty_binary_names(
+        ParsedLeaf::Binary(matcher, span) => {
+            if let Some(graph) = graph {
+                check_non_empty_names(
                     matcher,
                     &graph.cx_cache.binary_names,
-                    *span,
+                    || ParseSingleError::NoBinaryNameMatch(*span),
                     errors,
-                ),
-                None => matcher.clone(),
-            },
-            *span,
-        ),
-        ParsedLeaf::BinaryId(matcher, span) => FiltersetLeaf::BinaryId(
-            match graph {
-                Some(graph) => {
-                    expect_non_empty_binary_ids(matcher, &graph.cx_cache.binary_ids, *span, errors)
-                }
-                None => matcher.clone(),
-            },
-            *span,
-        ),
+                );
+            }
+            FiltersetLeaf::Binary(matcher.clone(), *span)
+        }
+        ParsedLeaf::BinaryId(matcher, span) => {
+            if let Some(graph) = graph {
+                check_non_empty_names(
+                    matcher,
+                    &graph.cx_cache.binary_ids,
+                    || ParseSingleError::NoBinaryIdMatch(*span),
+                    errors,
+                );
+            }
+            FiltersetLeaf::BinaryId(matcher.clone(), *span)
+        }
         ParsedLeaf::Platform(platform, span) => FiltersetLeaf::Platform(*platform, *span),
         ParsedLeaf::Test(matcher, span) => FiltersetLeaf::Test(matcher.clone(), *span),
         ParsedLeaf::Group(matcher, span) => FiltersetLeaf::Group(
@@ -267,48 +267,25 @@ fn expect_non_empty_packages(
     packages
 }
 
-fn expect_non_empty_binary_names(
+fn check_non_empty_names<S>(
     matcher: &NameMatcher,
-    all_binary_names: &HashSet<&str>,
-    span: SourceSpan,
+    all_names: &HashSet<S>,
+    on_empty: impl FnOnce() -> ParseSingleError,
     errors: &mut Vec<ParseSingleError>,
-) -> NameMatcher {
+) where
+    S: Borrow<str> + Eq + Hash,
+{
     let any_matches = match matcher {
-        NameMatcher::Equal { value, .. } => all_binary_names.contains(value.as_str()),
+        NameMatcher::Equal { value, .. } => all_names.contains(value.as_str()),
         _ => {
-            // For anything more complex than equals, iterate over all the binary names.
-            all_binary_names
-                .iter()
-                .any(|binary_name| matcher.is_match(binary_name))
+            // For anything more complex than equals, iterate over all candidate names.
+            all_names.iter().any(|name| matcher.is_match(name.borrow()))
         }
     };
 
     if !any_matches {
-        errors.push(ParseSingleError::NoBinaryNameMatch(span));
+        errors.push(on_empty());
     }
-    matcher.clone()
-}
-
-fn expect_non_empty_binary_ids(
-    matcher: &NameMatcher,
-    all_binary_ids: &HashSet<SmolStr>,
-    span: SourceSpan,
-    errors: &mut Vec<ParseSingleError>,
-) -> NameMatcher {
-    let any_matches = match matcher {
-        NameMatcher::Equal { value, .. } => all_binary_ids.contains(value.as_str()),
-        _ => {
-            // For anything more complex than equals, iterate over all the binary IDs.
-            all_binary_ids
-                .iter()
-                .any(|binary_id| matcher.is_match(binary_id))
-        }
-    };
-
-    if !any_matches {
-        errors.push(ParseSingleError::NoBinaryIdMatch(span));
-    }
-    matcher.clone()
 }
 
 fn expect_known_group(

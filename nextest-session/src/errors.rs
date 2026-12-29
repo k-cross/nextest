@@ -6,12 +6,14 @@
 //! Each phase returns its natural error type rather than one merged enum, so
 //! that a frontend can keep its own rendering and exit-code policy for each.
 
+use itertools::Itertools;
 pub use nextest_filtering::errors::FiltersetParseErrors;
 use nextest_metadata::RustBinaryId;
 pub use nextest_runner::errors::{
-    ConfigParseError, ConfigureHandleInheritanceError, CreateTestListError, FromMessagesError,
-    ProfileNotFound, TestFilterBuildError, TestRunnerBuildError, TestRunnerExecuteErrors,
-    WriteEventError, WriteTestListError,
+    CompiledSectionErrors, ConfigParseError, ConfigParseErrorDescription, ConfigParseErrorKind,
+    ConfigureHandleInheritanceError, CreateTestListError, FromMessagesError,
+    HostPlatformDetectError, ProfileNotFound, TestFilterBuildError, TestRunnerBuildError,
+    TestRunnerExecuteErrors, WriteEventError, WriteTestListError,
 };
 use nextest_runner::helpers::plural;
 use thiserror::Error;
@@ -54,7 +56,6 @@ fn describe_binary_mismatch(missing: &[RustBinaryId], unexpected: &[RustBinaryId
         let names = binary_ids
             .iter()
             .map(|binary_id| format!("`{binary_id}`"))
-            .collect::<Vec<_>>()
             .join(", ");
         format!("{} {names}", plural::binaries_str(binary_ids.len()))
     };
@@ -74,11 +75,11 @@ fn describe_binary_mismatch(missing: &[RustBinaryId], unexpected: &[RustBinaryId
 pub enum ExecuteError {
     /// Configuring how file handles are inherited failed.
     #[error(transparent)]
-    ConfigureHandleInheritance(ConfigureHandleInheritanceError),
+    ConfigureHandleInheritance(#[from] ConfigureHandleInheritanceError),
 
     /// The runner failed to execute tests or to report their results.
     #[error(transparent)]
-    Execute(TestRunnerExecuteErrors<WriteEventError>),
+    Execute(#[from] TestRunnerExecuteErrors<WriteEventError>),
 }
 
 #[cfg(test)]

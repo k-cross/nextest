@@ -8,14 +8,12 @@
 //! and that the JSON the two commands write is what Buck2's callbacks parse
 //! back out.
 //!
-//! It is opt-in. Buck2 needs a fix that is not upstream yet -- an
-//! `InternalRunnerTestInfo` target makes `buck2 test` fail while tearing the
-//! run down, and a failing test exits zero -- so running this against a stock
-//! Buck2 reports a problem that is not nextest's. Set
-//! `BUCK2_NEXTEST_RUN_EXAMPLE=1` once `buck2` on `PATH` carries the fix.
+//! It is opt-in, because the rule library needs the 2026-11-01 release of Buck2
+//! or later. Set `BUCK2_NEXTEST_RUN_EXAMPLE=1` if `buck2` on `PATH` is at least
+//! that new.
 
-use camino::Utf8PathBuf;
-use std::process::Command;
+use camino::{Utf8Path, Utf8PathBuf};
+use std::process::{Command, Output};
 
 /// The environment variable that opts in to this test.
 const OPT_IN: &str = "BUCK2_NEXTEST_RUN_EXAMPLE";
@@ -38,7 +36,7 @@ fn buck_project() -> Option<Utf8PathBuf> {
 }
 
 /// Runs `buck2 test` in the example project with this binary on `PATH`.
-fn buck2_test(project: &Utf8PathBuf, args: &[&str]) -> std::process::Output {
+fn buck2_test(project: &Utf8Path, args: &[&str]) -> Output {
     let binary_dir = Utf8PathBuf::from(env!("CARGO_BIN_EXE_buck2-nextest"))
         .parent()
         .expect("the test binary has a parent directory")

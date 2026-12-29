@@ -65,7 +65,7 @@ load("@nextest//:nextest_toolchain.bzl", "nextest_toolchain")
 
 nextest_toolchain(
     name = "nextest",
-    nextest = "//tools:buck2-nextest",
+    nextest = "root//tools:buck2-nextest",
     visibility = ["PUBLIC"],
 )
 ```
@@ -107,13 +107,29 @@ Buck2 builds the command line, so a profile is chosen on the toolchain rather th
 system_nextest_toolchain(
     name = "nextest",
     profile = "ci",
-    config_file = "//:nextest-config",
+    config_file = "root//:nextest-config",
     visibility = ["PUBLIC"],
 )
 ```
 
-`config_file` is a source, so naming it makes the configuration an input to every test action —
-which is what lets it be found under remote execution.
+`config_file` is a source, so export the file from the `BUCK` file at the project root:
+
+```python
+export_file(
+    name = "nextest-config",
+    src = ".config/nextest.toml",
+    visibility = ["PUBLIC"],
+)
+```
+
+Setting `config_file` makes the configuration an input to every test action, which is what lets it
+be found under remote execution.
+
+!!! warning "Set `config_file` if you have a configuration file"
+
+    Without `config_file`, `buck2-nextest` still reads `.config/nextest.toml`, but Buck2 doesn't
+    know that it does. Buck2 then reuses a cached listing after the file changes, so a new default
+    filter, for example, has no effect until something else invalidates the listing.
 
 A profile's [default filter](../selecting.md#running-a-subset-of-tests-by-default) applies to
 *listing*, so Buck2 never schedules an action for a test the filter would discard. It is not applied
@@ -158,7 +174,11 @@ Some limits follow from Buck2 owning the run:
 
 * **Rust targets only.** Nextest lists and runs tests over the libtest protocol.
 * **Nothing that spans tests.** Test groups, global fail-fast, partitioning, and a run-level JUnit
-  report have no meaning when each test is a separate action. Buck2's own scheduling replaces them.
+  report have no meaning when each test is a separate action. Buck2's own scheduling replaces them,
+  and a profile's `junit` settings are ignored.
+* **Setup scripts run once per test.** Each action is its own nextest run, so a
+  [setup script](../configuration/setup-scripts.md) that applies to a test runs in that test's
+  action.
 * **On current Buck2, every listed test is an action, ignored tests included.** An ignored test's
   action is cheap, but under remote execution it still transfers the test binary, which is one of
   the action's inputs. See [Ignored tests](#ignored-tests).
@@ -166,25 +186,28 @@ Some limits follow from Buck2 owning the run:
   in a listing entry isn't in the binary, the binary decides what happens. A libtest binary runs no
   tests and exits successfully, which is reported as a pass. Buck2 lists and runs the same binary,
   so the two agree in normal use.
+* **The standard library comes from Buck2's Rust toolchain.** A test that links libstd dynamically
+  finds it in the toolchain's `sysroot_path`, or, if there isn't one, where the toolchain's `rustc`
+  says it is. Under remote execution, set `sysroot_path` so that the library is an input.
 * **No `buck2 test -- <nextest args>` passthrough.** Buck2 builds the command line; configure
   nextest through the toolchain and `.config/nextest.toml` instead.
 
 ## Buck2 support
 
-`InternalRunnerTestInfo` landed in Buck2 in June 2026, but does not yet work in open-source Buck2.
-Two bugs affect any target using it, neither of them nextest's:
+Use the November 1, 2026 release of Buck2 or later. The rule library loads `rust_test` from where the
+prelude has kept it since then.
 
-* `buck2 test` fails while tearing the run down, after every result has already been reported
-  correctly. The internal runner's orchestrator is dropped before the results channel is drained,
-  and its `Drop` poisons the channel. Reported as
-  [facebook/buck2#1479](https://github.com/facebook/buck2/issues/1479), fixed by
-  [#1461](https://github.com/facebook/buck2/pull/1461).
-* A failing test still exits zero. The exit code comes from the external test executor, which never
-  saw these tests, so failures never reach it — a red run reports success.
+Releases before October 1, 2026 also have a bug that affects any target using
+`InternalRunnerTestInfo`: `buck2 test` fails while tearing the run down, after every result has
+already been reported, and doesn't say when a target's tests couldn't be listed. Reported as
+[facebook/buck2#1479](https://github.com/facebook/buck2/issues/1479), fixed by
+[#1461](https://github.com/facebook/buck2/pull/1461).
 
-Both reproduce with a rule that returns `InternalRunnerTestInfo` and runs `/bin/echo`, with nextest
-nowhere in the picture. Against a Buck2 carrying both fixes, the example project in
-`buck2-nextest/buck/` reports `Pass 6, Skip 1`, and a failing test exits 32.
+With a supported release, the example project in `buck2-nextest/buck/` reports `Pass 6, Skip 1`, and
+a failing test exits 32. If `buck2-nextest list` fails, for example because `.config/nextest.toml` is
+invalid, Buck2 counts the target as a build failure and exits nonzero. It prints only the exit code
+of the listing command; to see the error itself, run the command recorded in `buck2 log show` by
+hand.
 
 Separately, reporting an ignored test without running an action needs Buck2 to accept a result in a
 listing entry, which it doesn't yet. Until it does, the listing's `status` and `message` are ignored

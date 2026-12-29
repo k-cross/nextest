@@ -6,18 +6,21 @@
 use camino::{FromPathBufError, Utf8PathBuf};
 use miette::Diagnostic;
 use nextest_session::{
-    NextestExitCode,
+    ConfigStyles, NextestExitCode,
     errors::{
-        ConfigParseError, ConfigureHandleInheritanceError, CreateTestListError, FromMessagesError,
-        KnownTestsBuildError, ProfileNotFound, TestFilterBuildError, TestRunnerBuildError,
-        TestRunnerExecuteErrors, WriteEventError,
+        ConfigParseError, ConfigParseErrorDescription, ConfigureHandleInheritanceError,
+        CreateTestListError, ExecuteError, FromMessagesError, HostPlatformDetectError,
+        KnownTestsBuildError, ProfileNotFound, SessionBuildError, TestFilterBuildError,
+        TestRunnerBuildError, TestRunnerExecuteErrors, WriteEventError,
     },
     events::CancelReason,
 };
+use std::{io, result};
+use swrite::{SWrite, swriteln};
 use thiserror::Error;
 
 /// The result type used throughout `buck2-nextest`.
-pub type Result<T, E = ExpectedError> = std::result::Result<T, E>;
+pub type Result<T, E = ExpectedError> = result::Result<T, E>;
 
 /// An error that is expected to occur in normal operation, and that carries an
 /// exit code.
@@ -32,7 +35,7 @@ pub enum ExpectedError {
     CurrentDirError {
         /// The underlying error.
         #[source]
-        error: std::io::Error,
+        error: io::Error,
     },
 
     /// The current directory was not valid UTF-8.
@@ -50,7 +53,7 @@ pub enum ExpectedError {
         path: Utf8PathBuf,
         /// The underlying error.
         #[source]
-        error: std::io::Error,
+        error: io::Error,
     },
 
     /// The project root, made absolute, was not valid UTF-8.
@@ -63,19 +66,29 @@ pub enum ExpectedError {
         error: FromPathBufError,
     },
 
+    /// The file naming the rustc libdir could not be read.
+    #[error("failed to read the rustc libdir from `{path}`")]
+    RustcLibdirReadError {
+        /// The path that could not be read.
+        path: Utf8PathBuf,
+        /// The underlying error.
+        #[source]
+        error: io::Error,
+    },
+
     /// The host platform could not be determined.
     #[error("failed to detect the host platform")]
     HostPlatformDetectError {
         /// The underlying error.
-        #[source]
-        error: Box<dyn std::error::Error + Send + Sync>,
+        #[from]
+        error: HostPlatformDetectError,
     },
 
     /// Nextest's configuration could not be parsed.
     #[error("failed to parse nextest configuration")]
     ConfigParseError {
         /// The underlying error.
-        #[source]
+        #[from]
         error: ConfigParseError,
     },
 
@@ -83,7 +96,7 @@ pub enum ExpectedError {
     #[error("profile not found")]
     ProfileNotFound {
         /// The underlying error.
-        #[source]
+        #[from]
         error: ProfileNotFound,
     },
 
@@ -91,7 +104,7 @@ pub enum ExpectedError {
     #[error("failed to construct test filter")]
     TestFilterBuildError {
         /// The underlying error.
-        #[source]
+        #[from]
         error: TestFilterBuildError,
     },
 
@@ -99,7 +112,7 @@ pub enum ExpectedError {
     #[error("failed to build the list of test binaries")]
     FromMessagesError {
         /// The underlying error.
-        #[source]
+        #[from]
         error: FromMessagesError,
     },
 
@@ -107,7 +120,7 @@ pub enum ExpectedError {
     #[error("failed to list tests")]
     CreateTestListError {
         /// The underlying error.
-        #[source]
+        #[from]
         error: CreateTestListError,
     },
 
@@ -123,7 +136,7 @@ pub enum ExpectedError {
     #[error("failed to set up the test runner")]
     TestRunnerBuildError {
         /// The underlying error.
-        #[source]
+        #[from]
         error: TestRunnerBuildError,
     },
 
@@ -144,7 +157,7 @@ pub enum ExpectedError {
     #[error("failed to serialize results for Buck2")]
     ResultSerializeError {
         /// The underlying error.
-        #[source]
+        #[from]
         error: serde_json::Error,
     },
 
@@ -153,14 +166,14 @@ pub enum ExpectedError {
     WriteEventError {
         /// The underlying error.
         #[source]
-        error: std::io::Error,
+        error: io::Error,
     },
 
     /// Configuring how file handles are inherited failed.
     #[error("failed to configure handle inheritance")]
     ConfigureHandleInheritanceError {
         /// The underlying error.
-        #[source]
+        #[from]
         error: ConfigureHandleInheritanceError,
     },
 
@@ -168,7 +181,7 @@ pub enum ExpectedError {
     #[error("failed to execute tests")]
     TestRunExecuteError {
         /// The underlying errors.
-        #[source]
+        #[from]
         error: TestRunnerExecuteErrors<WriteEventError>,
     },
 
@@ -192,6 +205,31 @@ pub enum ExpectedError {
 }
 
 impl ExpectedError {
+    pub(crate) fn from_session_build(error: SessionBuildError) -> Self {
+        match error {
+            SessionBuildError::FromMessages(error) => Self::FromMessagesError { error },
+            SessionBuildError::CreateTestList(error) => Self::CreateTestListError { error },
+        }
+    }
+
+    pub(crate) fn from_known_tests_build(error: KnownTestsBuildError) -> Self {
+        match error {
+            KnownTestsBuildError::Session(error) => Self::from_session_build(error),
+            error @ KnownTestsBuildError::BinaryMismatch { .. } => {
+                Self::KnownTestsMismatch { error }
+            }
+        }
+    }
+
+    pub(crate) fn from_execute(error: ExecuteError) -> Self {
+        match error {
+            ExecuteError::ConfigureHandleInheritance(error) => {
+                Self::ConfigureHandleInheritanceError { error }
+            }
+            ExecuteError::Execute(error) => Self::TestRunExecuteError { error },
+        }
+    }
+
     /// Returns the process exit code for this error.
     ///
     /// These match `cargo-nextest`'s codes so that tooling can treat the two
@@ -202,12 +240,13 @@ impl ExpectedError {
             | Self::CurrentDirNonUtf8 { .. }
             | Self::ProjectRootAbsoluteError { .. }
             | Self::ProjectRootNonUtf8 { .. }
+            | Self::RustcLibdirReadError { .. }
             | Self::HostPlatformDetectError { .. }
-            | Self::ConfigParseError { .. }
             | Self::ProfileNotFound { .. }
             | Self::TestFilterBuildError { .. }
             | Self::TestRunnerBuildError { .. }
             | Self::ConfigureHandleInheritanceError { .. } => NextestExitCode::SETUP_ERROR,
+            Self::ConfigParseError { error } => error.exit_code(),
             Self::FromMessagesError { .. }
             | Self::CreateTestListError { .. }
             | Self::KnownTestsMismatch { .. }
@@ -220,5 +259,28 @@ impl ExpectedError {
             | Self::WriteEventError { .. }
             | Self::TestRunExecuteError { .. } => NextestExitCode::WRITE_OUTPUT_ERROR,
         }
+    }
+
+    /// Renders the error for display on standard error.
+    pub fn render(self) -> String {
+        if let Self::ConfigParseError { error } = &self {
+            match error.describe(ConfigStyles::default()) {
+                ConfigParseErrorDescription::CompileErrors(sections) => {
+                    let mut out = String::new();
+                    for section in sections {
+                        swriteln!(out, "error: {}", section.header);
+                        for report in section.reports {
+                            swriteln!(out, "{report:?}");
+                        }
+                    }
+                    return out;
+                }
+                ConfigParseErrorDescription::Message(message) => {
+                    return format!("error: {message}\n");
+                }
+                ConfigParseErrorDescription::HeaderWithSource(_) => {}
+            }
+        }
+        format!("{:?}\n", miette::Report::new(self))
     }
 }

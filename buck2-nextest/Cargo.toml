@@ -2,7 +2,7 @@
 name = "buck2-nextest"
 description = "A next-generation test runner for Buck2."
 version = "0.1.0"
-license = "Apache-2.0 OR MIT"
+license.workspace = true
 repository = "https://github.com/nextest-rs/nextest"
 documentation = "https://nexte.st"
 keywords = ["nextest", "test-runner", "buck2"]
@@ -26,7 +26,7 @@ miette = { workspace = true, features = ["fancy"] }
 nextest-session = { version = "=0.1.0", path = "../nextest-session" }
 nextest-workspace-hack.workspace = true
 semver.workspace = true
-serde = { workspace = true, features = ["derive"] }
+serde.workspace = true
 serde_json.workspace = true
 swrite.workspace = true
 thiserror.workspace = true

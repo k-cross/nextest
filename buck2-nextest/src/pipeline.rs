@@ -16,15 +16,16 @@ use crate::{
 use camino::Utf8PathBuf;
 use iddqd::id_ord_map;
 use nextest_session::{
-    ConfigExperimental, EarlyProfile, EnvironmentMap, EvaluatableProfile, FilterBound,
-    KnownTestListOptions, ListProgressOptions, NextestConfig, ParseContext, PathMapper,
-    SessionContext, SessionInputs, ShowProgress, ShowTerminalProgress, TestFilter, TestListOptions,
-    TestSession, ThemeCharacters, UnfilteredTestCase,
-    errors::{KnownTestsBuildError, SessionBuildError},
-    force_or_new_run_id,
+    EnvironmentMap, EvaluatableProfile, FilterBound, KnownTestListOptions, ListProgressOptions,
+    NextestConfig, ParseContext, PathMapper, RustBinaryId, SessionContext, SessionInputs,
+    ShowProgress, ShowTerminalProgress, TestFilter, TestListOptions, TestSession, ThemeCharacters,
+    UnfilteredTestCase, force_or_new_run_id, load_config,
 };
 use semver::Version;
-use std::io::{self, IsTerminal};
+use std::{
+    collections::BTreeMap,
+    io::{self, IsTerminal},
+};
 
 /// Everything both modes need to reach the pipeline.
 #[derive(Debug)]
@@ -49,38 +50,26 @@ impl Context {
     /// Loads nextest's configuration from the project root.
     pub(crate) fn load_config(&self) -> Result<NextestConfig> {
         let pcx = ParseContext::without_graph();
-
-        NextestConfig::from_sources(
-            self.project_root.clone(),
+        Ok(load_config(
+            &self.project_root,
             &pcx,
             self.config_file.as_deref(),
             &[],
-            &ConfigExperimental::from_env(),
-        )
-        .map_err(|error| ExpectedError::ConfigParseError { error })
+        )?)
     }
 
-    /// Looks up the profile to run under.
+    /// Looks up and resolves the profile to run under.
     pub(crate) fn load_profile<'cfg>(
         &self,
         config: &'cfg NextestConfig,
-    ) -> Result<EarlyProfile<'cfg>> {
+    ) -> Result<EvaluatableProfile<'cfg>> {
         let name = self
             .profile_name
             .as_deref()
             .unwrap_or(NextestConfig::DEFAULT_PROFILE);
-        config
-            .profile(name)
-            .map_err(|error| ExpectedError::ProfileNotFound { error })
-    }
-
-    /// Resolves the profile against the platforms it will run on.
-    pub(crate) fn evaluate_profile<'cfg>(
-        &self,
-        early_profile: EarlyProfile<'cfg>,
-    ) -> EvaluatableProfile<'cfg> {
-        early_profile
-            .apply_build_platforms(&self.binaries.binary_list.rust_build_meta.build_platforms)
+        let early_profile = config.profile(name)?;
+        Ok(early_profile
+            .apply_build_platforms(&self.binaries.binary_list.rust_build_meta.build_platforms))
     }
 
     /// Builds the context a session runs under.
@@ -123,7 +112,7 @@ impl Context {
                 ),
             },
         )
-        .map_err(session_build_error)
+        .map_err(ExpectedError::from_session_build)
     }
 
     /// Produces a session for `test_case` without listing the binary.
@@ -135,13 +124,8 @@ impl Context {
         filter_bound: FilterBound,
         test_case: UnfilteredTestCase,
     ) -> Result<TestSession<'a>> {
-        let known_tests = self
-            .binaries
-            .binary_list
-            .rust_binaries
-            .iter()
-            .map(|binary| (binary.id.clone(), id_ord_map! { test_case.clone() }))
-            .collect();
+        let known_tests =
+            BTreeMap::from([(RustBinaryId::new(&self.label), id_ord_map! { test_case })]);
 
         TestSession::build_with_known_tests(
             ctx,
@@ -155,12 +139,7 @@ impl Context {
                 filter_bound,
             },
         )
-        .map_err(|error| match error {
-            KnownTestsBuildError::Session(error) => session_build_error(error),
-            error @ KnownTestsBuildError::BinaryMismatch { .. } => {
-                ExpectedError::KnownTestsMismatch { error }
-            }
-        })
+        .map_err(ExpectedError::from_known_tests_build)
     }
 
     fn session_inputs(&self) -> SessionInputs<'_> {
@@ -171,12 +150,5 @@ impl Context {
             env: EnvironmentMap::empty(),
             path_mapper: PathMapper::noop(),
         }
-    }
-}
-
-fn session_build_error(error: SessionBuildError) -> ExpectedError {
-    match error {
-        SessionBuildError::FromMessages(error) => ExpectedError::FromMessagesError { error },
-        SessionBuildError::CreateTestList(error) => ExpectedError::CreateTestListError { error },
     }
 }

@@ -11,18 +11,18 @@
 //! `--listed-test` and the appended value binds to it.
 
 use crate::{
-    convert::{TargetInput, to_binary_list},
-    errors::Result,
+    convert::{TargetInput, resolve_path, to_binary_list},
+    errors::{ExpectedError, Result},
     list::list,
     output::ListedTestFilter,
     pipeline::Context,
     project_root,
     run_one::{TestSelection, run_one},
 };
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Args, Parser, Subcommand};
-use nextest_session::WriteStr;
-use std::collections::BTreeMap;
+use nextest_session::{PlatformLibdir, PlatformLibdirUnavailable, WriteStr};
+use std::{collections::BTreeMap, fs};
 
 /// A nextest client for Buck2's internal test runner.
 #[derive(Debug, Parser)]
@@ -83,6 +83,47 @@ struct TargetArgs {
     /// A nextest configuration file to read instead of the default.
     #[arg(long, value_name = "PATH")]
     config_file: Option<Utf8PathBuf>,
+
+    #[command(flatten)]
+    rustc_libdir: RustcLibdirArgs,
+}
+
+#[derive(Debug, Args)]
+#[group(multiple = false)]
+struct RustcLibdirArgs {
+    /// The directory holding the standard library the test was built with.
+    #[arg(long, value_name = "PATH")]
+    rustc_libdir: Option<Utf8PathBuf>,
+
+    /// A file holding the output of `rustc --print=target-libdir`.
+    #[arg(long, value_name = "PATH")]
+    rustc_libdir_file: Option<Utf8PathBuf>,
+
+    /// The test finds the standard library without a libdir.
+    #[arg(long)]
+    no_rustc_libdir: bool,
+}
+
+impl RustcLibdirArgs {
+    fn into_libdir(self, project_root: &Utf8Path) -> Result<Option<PlatformLibdir>> {
+        if self.no_rustc_libdir {
+            return Ok(Some(PlatformLibdir::from_unavailable(
+                PlatformLibdirUnavailable::NOT_NEEDED,
+            )));
+        }
+        if let Some(path) = self.rustc_libdir {
+            let path = resolve_path(project_root, path);
+            return Ok(Some(PlatformLibdir::from_path(path)));
+        }
+        let Some(path) = self.rustc_libdir_file else {
+            return Ok(None);
+        };
+        let path = resolve_path(project_root, path);
+        match fs::read(&path) {
+            Ok(output) => Ok(Some(PlatformLibdir::from_rustc_stdout(Some(output)))),
+            Err(error) => Err(ExpectedError::RustcLibdirReadError { path, error }),
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -172,13 +213,15 @@ impl TargetArgs {
         let cwd = project_root::current_dir()?;
         let project_root = project_root::resolve(self.project_root.as_deref(), &cwd)?;
         let env: BTreeMap<String, String> = self.env.into_iter().collect();
+        let rustc_libdir = self.rustc_libdir.into_libdir(&project_root)?;
         let binaries = to_binary_list(
-            &TargetInput {
+            TargetInput {
                 label: &self.label,
-                program: &self.program,
-                leading_args: &self.args,
-                env: &env,
-                cwd: &cwd,
+                program: self.program,
+                leading_args: self.args,
+                env,
+                cwd,
+                rustc_libdir,
             },
             &project_root,
         )?;
@@ -343,5 +386,33 @@ mod tests {
     fn a_program_is_required() {
         App::try_parse_from(["buck2-nextest", "list", "--label", "root//:demo"])
             .expect_err("the program is required");
+    }
+
+    #[test]
+    fn env_pairs_parse_and_reject_malformed_values() {
+        let args = parse_run(&[
+            "--env",
+            "FIRST=1",
+            "--env",
+            "WITH_EQUALS=a=b=c",
+            "--env",
+            "EMPTY=",
+            "--test-name",
+            "tests::demo",
+        ])
+        .expect("valid env pairs parse");
+        assert_eq!(
+            args.target.env,
+            vec![
+                ("FIRST".to_owned(), "1".to_owned()),
+                ("WITH_EQUALS".to_owned(), "a=b=c".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+            ]
+        );
+
+        for invalid in ["no-equals-sign", "=value"] {
+            parse_run(&["--env", invalid, "--test-name", "tests::demo"])
+                .expect_err(&format!("`{invalid}` is not a valid KEY=VALUE pair"));
+        }
     }
 }

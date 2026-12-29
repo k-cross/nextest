@@ -30,10 +30,12 @@
 //!
 //! In order:
 //!
-//! 1. [`NextestConfig::from_sources`] loads configuration from
-//!    `.config/nextest.toml` under the workspace root, with a [`ParseContext`]
-//!    -- [`ParseContext::without_graph`] when there is no Cargo package graph,
-//!    which disables the package-graph filterset predicates and nothing else.
+//! 1. [`load_config`] (or [`VersionOnlyConfig::from_sources`] paired with
+//!    [`NextestConfig::from_sources`] when checking version constraints) loads
+//!    configuration from `.config/nextest.toml` under the workspace root, with
+//!    a [`ParseContext`] -- [`ParseContext::without_graph`] when there is no
+//!    Cargo package graph, which disables the package-graph filterset
+//!    predicates and nothing else.
 //! 2. [`EarlyProfile::apply_build_platforms`] turns the profile into an
 //!    [`EvaluatableProfile`].
 //! 3. [`parse_filtersets`] compiles filterset inputs against the profile's
@@ -61,13 +63,13 @@
 //! use camino::Utf8PathBuf;
 //! use iddqd::IdOrdMap;
 //! use nextest_session::{
-//!     BinaryList, BuildPlatform, BuildPlatforms, ConfigExperimental, EnvironmentMap, FilterBound,
-//!     InputHandlerKind, ListProgressOptions, NextestConfig, NextestRunMode, NoTestsBehavior,
-//!     PackageId, PackageInfo, ParseContext, PathMapper, ReporterBuilder, ReporterOutput,
-//!     RunIgnored, RustBinaryId, RustBuildMeta, RustTestBinary, RustTestBinaryKind,
-//!     SessionContext, SessionInputs, ShowProgress, ShowTerminalProgress, SignalHandlerKind,
-//!     StructuredReporter, TestBinaryInvocation, TestFilter, TestFilterPatterns, TestListOptions,
-//!     TestRunnerBuilder, TestSession, ThemeCharacters, final_outcome, force_or_new_run_id,
+//!     BinaryList, BuildPlatform, BuildPlatforms, EnvironmentMap, FilterBound, InputHandlerKind,
+//!     ListProgressOptions, NextestConfig, NextestRunMode, NoTestsBehavior, PackageId,
+//!     PackageInfo, ParseContext, PathMapper, ReporterBuilder, ReporterOutput, RunIgnored,
+//!     RustBinaryId, RustBuildMeta, RustTestBinary, RustTestBinaryKind, SessionContext,
+//!     SessionInputs, ShowProgress, ShowTerminalProgress, SignalHandlerKind, StructuredReporter,
+//!     TestBinaryInvocation, TestFilter, TestFilterPatterns, TestListOptions, TestRunnerBuilder,
+//!     TestSession, ThemeCharacters, final_outcome, force_or_new_run_id, load_config,
 //!     run_to_completion,
 //! };
 //! use semver::Version;
@@ -102,13 +104,7 @@
 //!
 //! // Load configuration and evaluate the profile.
 //! let pcx = ParseContext::without_graph();
-//! let config = NextestConfig::from_sources(
-//!     project_root.clone(),
-//!     &pcx,
-//!     None,
-//!     &[],
-//!     &ConfigExperimental::from_env(),
-//! )?;
+//! let config = load_config(&project_root, &pcx, None, &[])?;
 //! let profile = config
 //!     .profile(NextestConfig::DEFAULT_PROFILE)?
 //!     .apply_build_platforms(&binary_list.rust_build_meta.build_platforms);
@@ -117,7 +113,7 @@
 //! let filter = TestFilter::new(
 //!     NextestRunMode::Test,
 //!     RunIgnored::Default,
-//!     TestFilterPatterns::new(Vec::new()),
+//!     TestFilterPatterns::default(),
 //!     Vec::new(),
 //! )?;
 //! let ctx = SessionContext::simple(force_or_new_run_id(), Version::new(0, 1, 0));
@@ -173,6 +169,7 @@
 //! # }
 //! ```
 
+mod config;
 mod context;
 pub mod errors;
 mod filter;
@@ -180,6 +177,7 @@ mod input;
 mod outcome;
 mod session;
 
+pub use config::load_config;
 pub use context::SessionContext;
 pub use filter::parse_filtersets;
 pub use guppy::PackageId;
@@ -187,12 +185,15 @@ pub use iddqd::IdOrdMap;
 pub use input::{KnownTestListOptions, SessionInputs, TestListOptions};
 pub use nextest_filtering::{Filterset, FiltersetKind, KnownGroups, ParseContext};
 pub use nextest_metadata::{
-    BuildPlatform, FilterMatch, MismatchReason, NextestExitCode, RustBinaryId, RustTestBinaryKind,
-    RustTestKind, TestCaseName,
+    BuildPlatform, FilterMatch, MismatchReason, NextestExitCode, PlatformLibdirUnavailable,
+    RustBinaryId, RustTestBinaryKind, RustTestKind, TestCaseName,
 };
 pub use nextest_runner::{
     cargo_config::EnvironmentMap,
-    config::core::{ConfigExperimental, EarlyProfile, EvaluatableProfile, NextestConfig},
+    config::core::{
+        ConfigExperimental, ConfigStyles, EarlyProfile, EvaluatableProfile, NextestConfig,
+        ToolConfigFile, VersionOnlyConfig,
+    },
     double_spawn::DoubleSpawnInfo,
     helpers::{ShowTerminalProgress, ThemeCharacters, force_or_new_run_id, plural},
     input::InputHandlerKind,
@@ -204,7 +205,7 @@ pub use nextest_runner::{
     },
     output_spec::LiveSpec,
     partition::PartitionerBuilder,
-    platform::BuildPlatforms,
+    platform::{BuildPlatforms, PlatformLibdir},
     reporter::{
         Reporter, ReporterBuilder, ReporterOutput, ReporterStats, ShowProgress, events,
         events::{ReporterEvent, RunOutcome},
