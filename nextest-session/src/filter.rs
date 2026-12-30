@@ -34,39 +34,20 @@ pub fn parse_filtersets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
-
-    fn no_groups() -> KnownGroups {
-        KnownGroups::Known {
-            custom_groups: HashSet::new(),
-        }
-    }
-
-    #[test]
-    fn valid_filtersets_parse_in_order() {
-        let pcx = ParseContext::without_graph();
-        let filtersets = parse_filtersets(
-            &pcx,
-            &["all()", "test(foo)"],
-            FiltersetKind::Test,
-            &no_groups(),
-        )
-        .expect("both filtersets are valid");
-        assert_eq!(filtersets.len(), 2);
-    }
 
     #[test]
     fn every_invalid_filterset_is_reported() {
         let pcx = ParseContext::without_graph();
-        let inputs = ["test(", "all()", "nonsense_predicate(foo)"];
-        let all_errors = parse_filtersets(&pcx, &inputs, FiltersetKind::Test, &no_groups())
+        let parse = |inputs: &[&str]| {
+            parse_filtersets(&pcx, inputs, FiltersetKind::Test, &KnownGroups::Unavailable)
+        };
+
+        let filtersets = parse(&["all()", "test(foo)"]).expect("both filtersets are valid");
+        assert_eq!(filtersets.len(), 2);
+
+        let errors = parse(&["test(", "all()", "nonsense_predicate(foo)"])
             .expect_err("two of the filtersets are invalid");
-        assert_eq!(
-            all_errors.len(),
-            2,
-            "both bad filtersets are reported, not just the first"
-        );
-        assert_eq!(all_errors[0].input, "test(");
-        assert_eq!(all_errors[1].input, "nonsense_predicate(foo)");
+        let inputs: Vec<_> = errors.iter().map(|error| error.input.as_str()).collect();
+        assert_eq!(inputs, ["test(", "nonsense_predicate(foo)"]);
     }
 }

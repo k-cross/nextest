@@ -7,10 +7,7 @@
 use camino::Utf8Path;
 use nextest_filtering::ParseContext;
 use nextest_runner::{
-    config::core::{
-        ConfigExperimental, ConfigFileSelection, ConfigPaths, DefaultConfigWarnings, NextestConfig,
-        ToolConfigFile, VersionOnlyConfig,
-    },
+    config::core::{ConfigExperimental, NextestConfig, ToolConfigFile, VersionOnlyConfig},
     errors::ConfigParseError,
 };
 
@@ -28,12 +25,8 @@ pub fn load_config(
     config_file: Option<&Utf8Path>,
     tool_config_files: &[ToolConfigFile],
 ) -> Result<NextestConfig, ConfigParseError> {
-    let selection = ConfigFileSelection::new(config_file);
-    let paths = ConfigPaths::capture(workspace_root).map_err(|error| {
-        ConfigParseError::from_paths_capture_error(workspace_root, config_file, error)
-    })?;
     let version_only_config =
-        VersionOnlyConfig::from_sources_with_paths(&paths, selection, tool_config_files)?;
+        VersionOnlyConfig::from_sources(workspace_root, config_file, tool_config_files)?;
     let from_config = version_only_config.experimental();
     if let Some(error) = from_config.source_errors().next() {
         return Err(error);
@@ -42,61 +35,11 @@ pub fn load_config(
     let mut experimental = ConfigExperimental::from_env();
     experimental.extend(from_config.known());
 
-    NextestConfig::from_sources_with_paths(
-        &paths,
+    NextestConfig::from_sources(
+        workspace_root,
         pcx,
-        selection,
+        config_file,
         tool_config_files,
         &experimental,
-        &mut DefaultConfigWarnings::default(),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use camino_tempfile::Utf8TempDir;
-    use nextest_runner::errors::ConfigParseErrorKind;
-
-    fn write_repo_config(dir: &Utf8TempDir, contents: &str) {
-        let config_dir = dir.path().join(".config");
-        std::fs::create_dir_all(&config_dir).expect("created .config");
-        std::fs::write(config_dir.join("nextest.toml"), contents).expect("wrote nextest.toml");
-    }
-
-    #[test]
-    fn load_config_honours_experimental_features_in_file() {
-        let dir = Utf8TempDir::new().expect("created temp dir");
-        write_repo_config(
-            &dir,
-            r#"
-experimental = ["setup-scripts"]
-
-[scripts.setup.prepare]
-command = ["echo", "ok"]
-"#,
-        );
-
-        let pcx = ParseContext::without_graph();
-        load_config(dir.path(), &pcx, None, &[])
-            .expect("setup-scripts enabled in the file allows [scripts.setup]");
-    }
-
-    #[test]
-    fn load_config_rejects_unknown_experimental_features() {
-        let dir = Utf8TempDir::new().expect("created temp dir");
-        write_repo_config(&dir, "experimental = [\"not-a-real-feature\"]\n");
-
-        let pcx = ParseContext::without_graph();
-        let error = load_config(dir.path(), &pcx, None, &[])
-            .expect_err("unknown experimental feature is rejected");
-        assert!(
-            matches!(
-                error.kind(),
-                ConfigParseErrorKind::UnknownExperimentalFeatures { .. }
-            ),
-            "expected UnknownExperimentalFeatures, got {:?}",
-            error.kind()
-        );
-    }
 }

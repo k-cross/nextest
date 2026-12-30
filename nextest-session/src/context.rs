@@ -4,8 +4,7 @@
 //! The identity and environment a session runs under.
 
 use nextest_runner::{
-    double_spawn::DoubleSpawnInfo, list::TestExecuteContext, runner::VersionEnvVars,
-    target_runner::TargetRunner,
+    double_spawn::DoubleSpawnInfo, runner::VersionEnvVars, target_runner::TargetRunner,
 };
 use quick_junit::ReportUuid;
 use semver::Version;
@@ -45,17 +44,6 @@ impl SessionContext {
             },
             double_spawn: DoubleSpawnInfo::disabled(),
             target_runner: TargetRunner::empty(),
-        }
-    }
-
-    /// Returns the context both the list and run phases hand to test processes.
-    pub fn test_execute_context<'a>(&'a self, profile_name: &'a str) -> TestExecuteContext<'a> {
-        TestExecuteContext {
-            run_id: self.run_id,
-            version_env_vars: &self.version_env_vars,
-            profile_name,
-            double_spawn: &self.double_spawn,
-            target_runner: &self.target_runner,
         }
     }
 }

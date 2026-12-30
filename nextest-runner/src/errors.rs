@@ -80,8 +80,7 @@ impl ConfigParseError {
         }
     }
 
-    /// Creates a `ConfigParseError` when capturing invocation paths fails.
-    pub fn from_paths_capture_error(
+    pub(crate) fn from_paths_capture_error(
         workspace_root: &Utf8Path,
         config_file: Option<&Utf8Path>,
         error: ConfigPathsCaptureError,
@@ -148,70 +147,63 @@ impl ConfigParseError {
         }
     }
 
-    /// Formats this error into a structured description for user-facing display.
-    pub fn describe(&self, styles: ConfigStyles) -> ConfigParseErrorDescription {
-        match &self.kind {
+    /// Returns the details to show the user, or `None` if the error's header and
+    /// source chain already describe it in full.
+    pub fn describe(&self, styles: ConfigStyles) -> Option<Vec<ConfigErrorSection>> {
+        fn join_styled<T: fmt::Display>(
+            items: impl IntoIterator<Item = T>,
+            style: Style,
+        ) -> String {
+            items
+                .into_iter()
+                .map(|item| item.style(style).to_string())
+                .join(", ")
+        }
+
+        let bold = styles.bold;
+        let file = self.display_file(styles);
+        let header = match &self.kind {
             ConfigParseErrorKind::CompileErrors(errors) => {
-                let sections = errors
-                    .iter()
-                    .map(|compile_error| {
-                        let section_str = match &compile_error.section {
-                            ConfigCompileSection::DefaultFilter => {
-                                format!("profile.{}.default-filter", compile_error.profile_name)
-                                    .style(styles.bold)
-                                    .to_string()
-                            }
-                            ConfigCompileSection::Override(index) => {
-                                let overrides =
-                                    format!("profile.{}.overrides", compile_error.profile_name);
-                                format!(
-                                    "{} at index {}",
-                                    overrides.style(styles.bold),
-                                    index.style(styles.bold),
-                                )
-                            }
-                            ConfigCompileSection::Script(index) => {
-                                let scripts =
-                                    format!("profile.{}.scripts", compile_error.profile_name);
-                                format!(
-                                    "{} at index {}",
-                                    scripts.style(styles.bold),
-                                    index.style(styles.bold),
-                                )
-                            }
-                        };
-                        let header = format!(
-                            "for config file {}, failed to parse {section_str}",
-                            self.display_file(styles),
-                        );
-                        let reports = compile_error.kind.reports().collect();
-                        CompiledSectionErrors { header, reports }
-                    })
-                    .collect();
-                ConfigParseErrorDescription::CompileErrors(sections)
+                let sections = errors.iter().map(|error| {
+                    let section = |name: &str| format!("profile.{}.{name}", error.profile_name);
+                    let indexed = |name: &str, index: usize| {
+                        format!(
+                            "{} at index {}",
+                            section(name).style(bold),
+                            index.style(bold)
+                        )
+                    };
+                    let section_str = match error.section {
+                        ConfigCompileSection::DefaultFilter => {
+                            section("default-filter").style(bold).to_string()
+                        }
+                        ConfigCompileSection::Override(index) => indexed("overrides", index),
+                        ConfigCompileSection::Script(index) => indexed("scripts", index),
+                    };
+                    ConfigErrorSection {
+                        header: format!("for config file {file}, failed to parse {section_str}"),
+                        reports: error.kind.reports().collect(),
+                    }
+                });
+                return Some(sections.collect());
             }
             ConfigParseErrorKind::UnknownTestGroups {
                 errors,
                 known_groups,
             } => {
-                let known_groups_str = known_groups
-                    .iter()
-                    .map(|group_name| group_name.style(styles.bold))
-                    .join(", ");
-                let mut errors_str = String::new();
+                let mut header = format!(
+                    "for config file {file}, unknown test groups defined (known groups: {}):\n",
+                    join_styled(known_groups, bold),
+                );
                 for error in errors {
                     swriteln!(
-                        errors_str,
+                        header,
                         " - group `{}` in overrides for profile `{}`",
-                        error.name.style(styles.bold),
-                        error.profile_name.style(styles.bold),
+                        error.name.style(bold),
+                        error.profile_name.style(bold),
                     );
                 }
-                ConfigParseErrorDescription::Message(format!(
-                    "for config file {}, unknown test groups defined \
-                     (known groups: {known_groups_str}):\n{errors_str}",
-                    self.display_file(styles),
-                ))
+                header
             }
             ConfigParseErrorKind::ProfileScriptErrors {
                 errors,
@@ -223,124 +215,83 @@ impl ConfigParseError {
                     list_scripts_using_run_filters,
                 } = &**errors;
 
-                let mut errors_str = format!(
-                    "for config file {}, errors encountered parsing [[profile.*.scripts]]\n",
-                    self.display_file(styles),
+                let mut header = format!(
+                    "for config file {file}, errors encountered parsing [[profile.*.scripts]]\n",
                 );
 
                 if !unknown_scripts.is_empty() {
-                    let known_scripts_str = known_scripts
-                        .iter()
-                        .map(|group_name| group_name.style(styles.bold))
-                        .join(", ");
                     swriteln!(
-                        errors_str,
-                        "- unknown scripts specified (known scripts: {known_scripts_str}):",
+                        header,
+                        "- unknown scripts specified (known scripts: {}):",
+                        join_styled(known_scripts, bold),
                     );
                     for error in unknown_scripts {
                         swriteln!(
-                            errors_str,
+                            header,
                             "  - script `{}` specified within profile `{}`",
-                            error.name.style(styles.bold),
-                            error.profile_name.style(styles.bold),
+                            error.name.style(bold),
+                            error.profile_name.style(bold),
                         );
                     }
                 }
 
                 if !wrong_script_types.is_empty() {
-                    swriteln!(errors_str, "- scripts specified with incorrect type:");
+                    swriteln!(header, "- scripts specified with incorrect type:");
                     for error in wrong_script_types {
                         swriteln!(
-                            errors_str,
+                            header,
                             "  - script `{}` specified within profile `{}` as {}, \
                              but is actually {}",
-                            error.name.style(styles.bold),
-                            error.profile_name.style(styles.bold),
-                            error.attempted.style(styles.bold),
-                            error.actual.style(styles.bold),
+                            error.name.style(bold),
+                            error.profile_name.style(bold),
+                            error.attempted.style(bold),
+                            error.actual.style(bold),
                         );
                     }
                 }
 
                 if !list_scripts_using_run_filters.is_empty() {
                     swriteln!(
-                        errors_str,
+                        header,
                         "- list-wrapper scripts specified using filters \
                          only available at runtime:",
                     );
                     for error in list_scripts_using_run_filters {
-                        let filters_str = plural::filters_str(error.filters.len());
-                        let filters = error
-                            .filters
-                            .iter()
-                            .map(|f| f.style(styles.bold))
-                            .join(", ");
                         swriteln!(
-                            errors_str,
-                            "  - script `{}` specified within profile `{}` \
-                             uses runtime {filters_str}: {filters}",
-                            error.name.style(styles.bold),
-                            error.profile_name.style(styles.bold),
+                            header,
+                            "  - script `{}` specified within profile `{}` uses runtime {}: {}",
+                            error.name.style(bold),
+                            error.profile_name.style(bold),
+                            plural::filters_str(error.filters.len()),
+                            join_styled(&error.filters, bold),
                         );
                     }
                 }
-
-                ConfigParseErrorDescription::Message(errors_str)
+                header
             }
-            ConfigParseErrorKind::UnknownExperimentalFeatures { unknown, known } => {
-                let unknown_str = unknown
-                    .iter()
-                    .map(|feature_name| feature_name.style(styles.bold))
-                    .join(", ");
-                let known_str = known
-                    .iter()
-                    .map(|feature_name| feature_name.style(styles.bold))
-                    .join(", ");
-
-                ConfigParseErrorDescription::Message(format!(
-                    "for config file {}, unknown experimental features defined: \
-                     {unknown_str} (known features: {known_str}):",
-                    self.display_file(styles),
-                ))
-            }
-            _ => ConfigParseErrorDescription::HeaderWithSource(
-                self.display_header(styles).to_string(),
+            ConfigParseErrorKind::UnknownExperimentalFeatures { unknown, known } => format!(
+                "for config file {file}, unknown experimental features defined: \
+                 {} (known features: {}):",
+                join_styled(unknown, bold),
+                join_styled(known, bold),
             ),
-        }
+            _ => return None,
+        };
+
+        Some(vec![ConfigErrorSection {
+            header,
+            reports: Vec::new(),
+        }])
     }
 }
 
-/// How a [`ConfigParseError`] should be presented to a user.
-///
-/// Some [`ConfigParseErrorKind`] variants carry structured sub-errors (such as
-/// [`miette::Report`] diagnostics or lists of invalid scripts and test groups)
-/// that cannot be represented by [`std::error::Error::source`] alone. Frontends
-/// call [`ConfigParseError::describe`] so that every integration renders those
-/// details consistently.
+/// Part of a [`ConfigParseError`], as returned by [`ConfigParseError::describe`].
 #[derive(Debug)]
-pub enum ConfigParseErrorDescription {
-    /// One or more filterset or target-spec compile errors, each paired with a
-    /// header identifying the config file and profile section.
-    CompileErrors(Vec<CompiledSectionErrors>),
-
-    /// A complete formatted diagnostic message incorporating all sub-errors.
-    ///
-    /// Callers should display this message directly without walking
-    /// [`std::error::Error::source`].
-    Message(String),
-
-    /// A header message (`failed to parse nextest config at ...`) whose details
-    /// come from walking [`std::error::Error::source`].
-    HeaderWithSource(String),
-}
-
-/// Compile errors for a single section of a nextest configuration file.
-#[derive(Debug)]
-pub struct CompiledSectionErrors {
-    /// The formatted header line naming the config file and section.
+pub struct ConfigErrorSection {
+    /// What went wrong, and where.
     pub header: String,
 
-    /// Individual diagnostic reports for each compile error in the section.
+    /// Diagnostics to show beneath the header.
     pub reports: Vec<miette::Report>,
 }
 

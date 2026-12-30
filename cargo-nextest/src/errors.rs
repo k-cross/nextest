@@ -800,7 +800,7 @@ impl ExpectedError {
                 err.source()
             }
             Self::ConfigParseError { err } => match err.describe(styles.config_styles) {
-                ConfigParseErrorDescription::CompileErrors(sections) => {
+                Some(sections) => {
                     for section in sections {
                         error!("{}", section.header);
                         for report in section.reports {
@@ -809,12 +809,8 @@ impl ExpectedError {
                     }
                     None
                 }
-                ConfigParseErrorDescription::Message(message) => {
-                    error!("{message}");
-                    None
-                }
-                ConfigParseErrorDescription::HeaderWithSource(header) => {
-                    error!("{header}");
+                None => {
+                    error!("{}", err.display_header(styles.config_styles));
                     err.source()
                 }
             },

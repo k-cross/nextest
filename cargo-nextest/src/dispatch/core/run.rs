@@ -15,11 +15,10 @@ use crate::{
     ExpectedError, Result,
     dispatch::helpers::{build_filtersets, resolve_user_config},
     output::OutputWriter,
-    reuse_build::ReuseBuildOpts,
+    reuse_build::{ReuseBuildOpts, make_path_mapper},
 };
 use camino::Utf8Path;
 use clap::{Args, builder::BoolishValueParser};
-use iddqd::IdOrdMap;
 use nextest_filtering::{FiltersetKind, ParseContext};
 use nextest_runner::{
     cargo_config::EnvironmentMap,
@@ -30,7 +29,7 @@ use nextest_runner::{
     errors::DisplayErrorChain,
     helpers::{ShowTerminalProgress, ThemeCharacters, force_or_new_run_id},
     input::InputHandlerKind,
-    list::{BinaryList, ListProgressOptions, PackageInfo, TestList},
+    list::{BinaryList, ListProgressOptions, TestList},
     platform::BuildPlatforms,
     record::{
         ComputedRerunInfo, PortableRecording, RecordOpts, RecordReader, RecordRetentionPolicy,
@@ -51,7 +50,9 @@ use nextest_runner::{
     user_config::{UserConfigExperimental, elements::UiConfig},
 };
 use nextest_session::{
-    RunFailure, SessionContext, TestSession, errors::ExecuteError, final_outcome, run_to_completion,
+    RunFailure, SessionContext, SessionInputs, TestSession,
+    errors::{ExecuteError, SessionBuildError},
+    final_outcome, run_to_completion,
 };
 use quick_junit::ReportUuid;
 use std::{
@@ -906,23 +907,33 @@ impl App {
         &'a self,
         ctx: &'a SessionContext,
         profile: &'a EvaluatableProfile<'a>,
-        packages: &'a IdOrdMap<PackageInfo>,
         binary_list: Arc<BinaryList>,
         test_filter: &TestFilter,
         show_progress: ShowProgress,
     ) -> Result<TestSession<'a>> {
-        let env = EnvironmentMap::new(&self.base.cargo_configs);
-        self.build_filter.compute_test_session(
-            ctx,
-            profile,
-            self.base.graph(),
-            packages,
-            self.base.workspace_root.clone(),
-            binary_list,
-            test_filter,
-            env,
+        let path_mapper = make_path_mapper(
             &self.base.reuse_build,
-            self.list_progress_options(show_progress),
+            self.base.graph(),
+            &binary_list.rust_build_meta.target_directory,
+            &binary_list.rust_build_meta.build_directory,
+        )?;
+        let inputs = SessionInputs {
+            binary_list,
+            packages: self.base.packages(),
+            workspace_root: self.base.workspace_root.clone(),
+            env: EnvironmentMap::new(&self.base.cargo_configs),
+            path_mapper,
+        };
+        let progress = self.list_progress_options(show_progress);
+        let options = self.build_filter.test_list_options(progress);
+
+        TestSession::build(ctx, profile, inputs, test_filter, options).map_err(
+            |error| match error {
+                SessionBuildError::FromMessages(err) => ExpectedError::FromMessagesError { err },
+                SessionBuildError::CreateTestList(err) => {
+                    ExpectedError::CreateTestListError { err }
+                }
+            },
         )
     }
 
@@ -945,58 +956,41 @@ impl App {
 
     pub(crate) fn exec_run(
         &self,
-        no_capture: bool,
-        rerun: Option<&RunIdOrRecordingSelector>,
-        runner_opts: &TestRunnerOpts,
-        reporter_opts: &ReporterOpts,
-        cli_args: Vec<String>,
-        output_writer: &mut OutputWriter,
-    ) -> Result<()> {
-        self.exec_run_impl(
-            RunKindOpts::Test {
-                no_capture,
-                rerun,
-                runner_opts,
-                reporter_opts,
-            },
-            cli_args,
-            output_writer,
-        )
-    }
-
-    pub(crate) fn exec_bench(
-        &self,
-        runner_opts: &BenchRunnerOpts,
-        reporter_opts: &BenchReporterOpts,
-        cli_args: Vec<String>,
-        output_writer: &mut OutputWriter,
-    ) -> Result<()> {
-        self.exec_run_impl(
-            RunKindOpts::Bench {
-                runner_opts,
-                reporter_opts,
-            },
-            cli_args,
-            output_writer,
-        )
-    }
-
-    /// The shared body of [`exec_run`](Self::exec_run) and
-    /// [`exec_bench`](Self::exec_bench).
-    ///
-    /// The two commands run the same pipeline; [`RunKindOpts`] carries what
-    /// differs between them, and each divergence is a match on it.
-    fn exec_run_impl(
-        &self,
         kind: RunKindOpts<'_>,
         cli_args: Vec<String>,
         output_writer: &mut OutputWriter,
     ) -> Result<()> {
-        let mode = kind.mode();
+        let (mode, cargo_command, rerun, interceptor, no_tests, no_input_handler) = match kind {
+            RunKindOpts::Test {
+                rerun,
+                runner_opts,
+                reporter_opts,
+                ..
+            } => (
+                NextestRunMode::Test,
+                "test",
+                rerun,
+                &runner_opts.interceptor,
+                runner_opts.no_tests,
+                reporter_opts.no_input_handler,
+            ),
+            RunKindOpts::Bench {
+                runner_opts,
+                reporter_opts,
+            } => (
+                NextestRunMode::Benchmark,
+                "bench",
+                // TODO: support reruns for benchmarks? value seems dubious.
+                None,
+                &runner_opts.interceptor,
+                runner_opts.no_tests,
+                reporter_opts.no_input_handler,
+            ),
+        };
         let pcx = ParseContext::new(self.base.graph());
-        let required_experimental = match kind {
-            RunKindOpts::Test { .. } => BTreeSet::new(),
-            RunKindOpts::Bench { .. } => BTreeSet::from([ConfigExperimental::Benchmarks]),
+        let required_experimental = match mode {
+            NextestRunMode::Test => BTreeSet::new(),
+            NextestRunMode::Benchmark => BTreeSet::from([ConfigExperimental::Benchmarks]),
         };
         let (version_only_config, config) = self.base.load_config(&pcx, &required_experimental)?;
         let profile = self.base.load_profile(&config)?;
@@ -1064,7 +1058,7 @@ impl App {
             RunKindOpts::Bench { .. } => true,
         };
 
-        let cap_strat = if no_capture || kind.interceptor().is_active() {
+        let cap_strat = if no_capture || interceptor.is_active() {
             CaptureStrategy::None
         } else if matches!(message_format, MessageFormat::Human) {
             CaptureStrategy::Split
@@ -1083,7 +1077,7 @@ impl App {
             resolve_user_config(self.base.early_args.user_config_location())?;
 
         // The -R/--rerun option requires the record experimental feature to be enabled.
-        if kind.rerun().is_some()
+        if rerun.is_some()
             && !resolved_user_config.is_experimental_enabled(UserConfigExperimental::Record)
         {
             return Err(ExpectedError::ExperimentalFeatureNotEnabled {
@@ -1117,7 +1111,7 @@ impl App {
             ),
         };
         reporter_builder.set_verbose(self.base.output.verbose);
-        let (rerun_state, expected_outstanding) = match kind.rerun() {
+        let (rerun_state, expected_outstanding) = match rerun {
             Some(selector) => {
                 let (rerun_state, outstanding_tests) = match selector {
                     RunIdOrRecordingSelector::RunId(selector) => self.resolve_rerun(selector)?,
@@ -1136,10 +1130,6 @@ impl App {
         // validation is complete.
         let rerun_build_scope = rerun_state.as_ref().map(|s| &s.root_info.build_scope.scope);
         let build_scope = self.base.resolve_build_scope(rerun_build_scope);
-        let cargo_command = match kind {
-            RunKindOpts::Test { .. } => "test",
-            RunKindOpts::Bench { .. } => "bench",
-        };
         let (binary_list, build_kind) = self
             .base
             .build_binary_list_with_scope(cargo_command, build_scope)?;
@@ -1147,20 +1137,24 @@ impl App {
 
         let profile = profile.apply_build_platforms(build_platforms);
         let ctx = self.session_context(&version_only_config, build_platforms);
-        let packages = self.base.packages(&binary_list);
 
         let session = self.build_test_session(
             &ctx,
             &profile,
-            &packages,
             binary_list,
             &test_filter,
-            kind.resolved_show_progress(&resolved_user_config.ui),
+            match kind {
+                RunKindOpts::Test { reporter_opts, .. } => {
+                    reporter_opts.resolved_show_progress(&resolved_user_config.ui)
+                }
+                RunKindOpts::Bench { reporter_opts, .. } => {
+                    reporter_opts.resolved_show_progress(&resolved_user_config.ui)
+                }
+            },
         )?;
         let test_list = session.test_list();
 
         // Validate interceptor mode requirements.
-        let interceptor = kind.interceptor();
         if interceptor.is_active() {
             let test_count = test_list.run_count();
 
@@ -1216,7 +1210,7 @@ impl App {
             SignalHandlerKind::Standard
         };
 
-        let input_handler = if kind.no_input_handler() || interceptor.debugger.is_some() {
+        let input_handler = if no_input_handler || interceptor.debugger.is_some() {
             InputHandlerKind::Noop
         } else if resolved_user_config.ui.input_handler {
             InputHandlerKind::Standard
@@ -1311,8 +1305,7 @@ impl App {
         let result = final_outcome(
             mode,
             outcome,
-            kind.no_tests()
-                .map(NoTestsBehaviorOpt::to_no_tests_behavior),
+            no_tests.map(NoTestsBehaviorOpt::to_no_tests_behavior),
             outstanding_not_seen_count,
         )
         .map_err(|failure| run_failure_to_error(failure, rerun_available));
@@ -1436,10 +1429,9 @@ struct RerunState {
     root_info: RerunRootInfo,
 }
 
-/// What the run and bench commands differ in; everything else is one pipeline
-/// in [`App::exec_run_impl`].
+/// What the run and bench commands differ in.
 #[derive(Clone, Copy, Debug)]
-enum RunKindOpts<'a> {
+pub(crate) enum RunKindOpts<'a> {
     Test {
         no_capture: bool,
         rerun: Option<&'a RunIdOrRecordingSelector>,
@@ -1450,51 +1442,6 @@ enum RunKindOpts<'a> {
         runner_opts: &'a BenchRunnerOpts,
         reporter_opts: &'a BenchReporterOpts,
     },
-}
-
-impl<'a> RunKindOpts<'a> {
-    fn mode(self) -> NextestRunMode {
-        match self {
-            Self::Test { .. } => NextestRunMode::Test,
-            Self::Bench { .. } => NextestRunMode::Benchmark,
-        }
-    }
-
-    fn rerun(self) -> Option<&'a RunIdOrRecordingSelector> {
-        match self {
-            Self::Test { rerun, .. } => rerun,
-            // TODO: support reruns for benchmarks? value seems dubious.
-            Self::Bench { .. } => None,
-        }
-    }
-
-    fn interceptor(self) -> &'a InterceptorOpt {
-        match self {
-            Self::Test { runner_opts, .. } => &runner_opts.interceptor,
-            Self::Bench { runner_opts, .. } => &runner_opts.interceptor,
-        }
-    }
-
-    fn no_tests(self) -> Option<NoTestsBehaviorOpt> {
-        match self {
-            Self::Test { runner_opts, .. } => runner_opts.no_tests,
-            Self::Bench { runner_opts, .. } => runner_opts.no_tests,
-        }
-    }
-
-    fn no_input_handler(self) -> bool {
-        match self {
-            Self::Test { reporter_opts, .. } => reporter_opts.no_input_handler,
-            Self::Bench { reporter_opts, .. } => reporter_opts.no_input_handler,
-        }
-    }
-
-    fn resolved_show_progress(self, resolved_ui: &UiConfig) -> ShowProgress {
-        match self {
-            Self::Test { reporter_opts, .. } => reporter_opts.resolved_show_progress(resolved_ui),
-            Self::Bench { reporter_opts, .. } => reporter_opts.resolved_show_progress(resolved_ui),
-        }
-    }
 }
 
 /// Maps a shared [`RunFailure`] onto this crate's error type, which carries

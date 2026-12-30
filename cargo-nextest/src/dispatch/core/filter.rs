@@ -4,25 +4,16 @@
 //! Test filtering options for core commands.
 
 use super::value_enums::{PlatformFilterOpts, RunIgnoredOpt};
-use crate::{ExpectedError, Result, reuse_build::make_path_mapper};
-use camino::Utf8PathBuf;
+use crate::{ExpectedError, Result};
 use clap::{ArgAction, Args};
-use guppy::graph::PackageGraph;
-use iddqd::IdOrdMap;
-use nextest_filtering::Filterset;
 use nextest_runner::{
-    cargo_config::EnvironmentMap,
-    config::core::{EvaluatableProfile, get_num_cpus},
-    list::{BinaryList, ListProgressOptions, PackageInfo},
+    config::core::get_num_cpus,
+    list::ListProgressOptions,
     partition::PartitionerBuilder,
-    reuse_build::ReuseBuildInfo,
     run_mode::NextestRunMode,
     test_filter::{FilterBound, RunIgnored, TestFilter, TestFilterPatterns},
 };
-use nextest_session::{
-    SessionContext, SessionInputs, TestListOptions, TestSession, errors::SessionBuildError,
-};
-use std::sync::Arc;
+use nextest_session::TestListOptions;
 
 /// Test filtering options.
 #[derive(Debug, Args)]
@@ -98,61 +89,25 @@ pub(crate) struct TestBuildFilter {
 }
 
 impl TestBuildFilter {
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn compute_test_session<'g>(
-        &self,
-        ctx: &'g SessionContext,
-        profile: &'g EvaluatableProfile<'g>,
-        graph: &'g PackageGraph,
-        packages: &'g IdOrdMap<PackageInfo>,
-        workspace_root: Utf8PathBuf,
-        binary_list: Arc<BinaryList>,
-        test_filter: &TestFilter,
-        env: EnvironmentMap,
-        reuse_build: &ReuseBuildInfo,
-        list_progress_options: ListProgressOptions,
-    ) -> Result<TestSession<'g>> {
-        let path_mapper = make_path_mapper(
-            reuse_build,
-            graph,
-            &binary_list.rust_build_meta.target_directory,
-            &binary_list.rust_build_meta.build_directory,
-        )?;
-
-        TestSession::build(
-            ctx,
-            profile,
-            SessionInputs {
-                binary_list,
-                packages,
-                workspace_root,
-                env,
-                path_mapper,
+    pub(crate) fn test_list_options(&self, progress: ListProgressOptions) -> TestListOptions<'_> {
+        TestListOptions {
+            partitioner_builder: self.partition.as_ref(),
+            platform_filter: self.platform_filter.into(),
+            filter_bound: if self.ignore_default_filter {
+                FilterBound::All
+            } else {
+                FilterBound::DefaultSet
             },
-            test_filter,
-            TestListOptions {
-                partitioner_builder: self.partition.as_ref(),
-                platform_filter: self.platform_filter.into(),
-                filter_bound: if self.ignore_default_filter {
-                    FilterBound::All
-                } else {
-                    FilterBound::DefaultSet
-                },
-                // TODO: do we need to allow customizing this?
-                list_threads: get_num_cpus(),
-                progress: list_progress_options,
-            },
-        )
-        .map_err(|error| match error {
-            SessionBuildError::FromMessages(err) => ExpectedError::FromMessagesError { err },
-            SessionBuildError::CreateTestList(err) => ExpectedError::CreateTestListError { err },
-        })
+            // TODO: do we need to allow customizing this?
+            list_threads: get_num_cpus(),
+            progress,
+        }
     }
 
     pub(crate) fn make_test_filter(
         &self,
         mode: NextestRunMode,
-        filter_exprs: Vec<Filterset>,
+        filter_exprs: Vec<nextest_filtering::Filterset>,
     ) -> Result<TestFilterWithCaptureOpts> {
         // Merge the test binary args into the patterns.
         let mut run_ignored = self.run_ignored.map(Into::into);

@@ -2416,7 +2416,8 @@ pub enum CancelReason {
 }
 
 impl CancelReason {
-    pub(crate) fn to_static_str(self) -> &'static str {
+    /// Returns a description of the reason, such as "test failure".
+    pub fn to_static_str(self) -> &'static str {
         match self {
             CancelReason::SetupScriptFailure => "setup script failure",
             CancelReason::TestFailure => "test failure",
@@ -2429,13 +2430,6 @@ impl CancelReason {
         }
     }
 }
-
-impl fmt::Display for CancelReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.to_static_str())
-    }
-}
-
 /// The kind of unit of work that nextest is executing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitKind {

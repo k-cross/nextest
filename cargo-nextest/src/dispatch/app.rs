@@ -7,8 +7,8 @@ use super::{
     EarlyArgs,
     common::CommonOpts,
     core::{
-        App, ArchiveApp, ArchiveOpts, BaseApp, BenchOpts, ListOpts, ReplayOpts, RunOpts,
-        exec_replay,
+        App, ArchiveApp, ArchiveOpts, BaseApp, BenchOpts, ListOpts, ReplayOpts, RunKindOpts,
+        RunOpts, exec_replay,
     },
     helpers::resolve_user_config,
     utility::{DebugCommand, SelfCommand, ShowConfigCommand, StoreCommand},
@@ -149,10 +149,12 @@ impl AppOpts {
                 )?;
                 let app = App::new(base, run_opts.build_filter)?;
                 app.exec_run(
-                    run_opts.no_capture,
-                    run_opts.rerun.as_ref(),
-                    &run_opts.runner_opts,
-                    &run_opts.reporter_opts,
+                    RunKindOpts::Test {
+                        no_capture: run_opts.no_capture,
+                        rerun: run_opts.rerun.as_ref(),
+                        runner_opts: &run_opts.runner_opts,
+                        reporter_opts: &run_opts.reporter_opts,
+                    },
                     cli_args,
                     output_writer,
                 )?;
@@ -169,9 +171,11 @@ impl AppOpts {
                     output_writer,
                 )?;
                 let app = App::new(base, bench_opts.build_filter)?;
-                app.exec_bench(
-                    &bench_opts.runner_opts,
-                    &bench_opts.reporter_opts,
+                app.exec_run(
+                    RunKindOpts::Bench {
+                        runner_opts: &bench_opts.runner_opts,
+                        reporter_opts: &bench_opts.reporter_opts,
+                    },
                     cli_args,
                     output_writer,
                 )?;
@@ -344,10 +348,12 @@ impl NtrOpts {
         )?;
         let app = App::new(base, self.run_opts.build_filter)?;
         app.exec_run(
-            self.run_opts.no_capture,
-            self.run_opts.rerun.as_ref(),
-            &self.run_opts.runner_opts,
-            &self.run_opts.reporter_opts,
+            RunKindOpts::Test {
+                no_capture: self.run_opts.no_capture,
+                rerun: self.run_opts.rerun.as_ref(),
+                runner_opts: &self.run_opts.runner_opts,
+                reporter_opts: &self.run_opts.reporter_opts,
+            },
             cli_args,
             output_writer,
         )?;

@@ -63,6 +63,7 @@ pub(crate) struct BaseApp {
     pub(crate) cargo_configs: CargoConfigs,
     double_spawn: OnceLock<DoubleSpawnInfo>,
     target_runner: OnceLock<TargetRunner>,
+    packages: OnceLock<IdOrdMap<PackageInfo>>,
 }
 
 impl BaseApp {
@@ -174,6 +175,7 @@ impl BaseApp {
 
             double_spawn: OnceLock::new(),
             target_runner: OnceLock::new(),
+            packages: OnceLock::new(),
         })
     }
 
@@ -460,18 +462,9 @@ impl BaseApp {
         &self.package_graph
     }
 
-    /// Returns package information for the packages `binary_list` refers to.
-    ///
-    /// `nextest-runner`'s list and run phases take this rather than the graph
-    /// itself, so that non-Cargo orchestrators can supply their own.
-    pub(crate) fn packages(&self, binary_list: &BinaryList) -> IdOrdMap<PackageInfo> {
-        PackageInfo::map_from_package_ids(
-            &self.package_graph,
-            binary_list
-                .rust_binaries
-                .iter()
-                .map(|binary| binary.package_id.as_str()),
-        )
+    pub(crate) fn packages(&self) -> &IdOrdMap<PackageInfo> {
+        self.packages
+            .get_or_init(|| PackageInfo::map_from_graph(&self.package_graph))
     }
 
     pub(crate) fn load_profile<'cfg>(

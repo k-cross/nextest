@@ -42,10 +42,10 @@ hands them over; it does not implement an interface for nextest to call.
   derives them from Buck2 labels, with a `0.0.0` version and the directory
   Buck2 ran the action in as the manifest directory, which is where tests run.
 * `TestBinaryInvocation`, per binary, for launchers that need extra leading
-  arguments or environment variables. Cargo-built
-  binaries need none of this; Buck2-built binaries often do. This is
-  deliberately *not* serialized into binary-list metadata, so archives do not
-  round-trip it.
+  arguments or environment variables, and for binaries whose tests are already
+  known. Cargo-built binaries need none of this; Buck2-built binaries often do.
+  This is deliberately *not* serialized into binary-list metadata, so archives
+  do not round-trip it.
 * A workspace root — tests see it as an absolute `NEXTEST_WORKSPACE_ROOT`, and
   configuration is read from `.config/nextest.toml` under it — and
   `BuildPlatforms` for the host and target.
@@ -64,10 +64,9 @@ In order:
 3. `parse_filtersets` compiles filterset inputs against the profile's known
    test groups, reporting every bad one at once.
 4. `TestSession::build` executes the binaries to enumerate their tests,
-   producing a `TestList` to write out (for listing) or run. A build system
-   that already knows each binary's tests uses
-   `TestSession::build_with_known_tests` instead, which filters them the same
-   way without executing anything. `buck2-nextest run` does this with the test
+   producing a `TestList` to write out (for listing) or run. A binary with
+   `TestBinaryInvocation::known_tests` isn't executed, and those tests are
+   filtered the same way instead. `buck2-nextest run` does this with the test
    its own listing described. The trade-off is that nothing checks a known
    test exists: a libtest binary asked for a test it doesn't have runs nothing
    and succeeds.

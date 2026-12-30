@@ -9,7 +9,10 @@ use crate::{
     platform::{BuildPlatforms, HostPlatform, PlatformLibdir},
     reuse_build::PathMapper,
 };
-use guppy::{CargoMetadata, PackageId, graph::PackageGraph};
+use guppy::{
+    CargoMetadata, PackageId,
+    graph::{PackageGraph, PackageMetadata},
+};
 use nextest_filtering::{CompiledExpr, EvalContext};
 use nextest_metadata::{BuildPlatform, RustBinaryId, RustTestBinaryKind};
 use std::{collections::BTreeSet, sync::LazyLock};
@@ -28,15 +31,16 @@ pub(super) static PACKAGE_METADATA_ID: &str =
 pub(super) static WORKSPACE_PACKAGE_ID: &str =
     "metadata-base 0.1.0 (path+file:///Users/fakeuser/local/testcrates/metadata/metadata-base)";
 
-pub(super) static PACKAGE_INFO_FIXTURE: LazyLock<PackageInfo> = LazyLock::new(|| {
-    let metadata = PACKAGE_GRAPH_FIXTURE
+pub(super) fn package_metadata() -> PackageMetadata<'static> {
+    PACKAGE_GRAPH_FIXTURE
         .metadata(&PackageId::new(PACKAGE_METADATA_ID))
-        .expect("package ID is valid");
-    PackageInfo::from_package_metadata(&metadata)
-});
+        .expect("package ID is valid")
+}
 
 pub(super) fn package_info() -> &'static PackageInfo {
-    &PACKAGE_INFO_FIXTURE
+    static PACKAGE_INFO: LazyLock<PackageInfo> =
+        LazyLock::new(|| PackageInfo::from_package_metadata(&package_metadata()));
+    &PACKAGE_INFO
 }
 
 /// Creates a test artifact with the given binary ID and sensible defaults.
@@ -51,7 +55,7 @@ pub(crate) fn make_test_artifact(binary_id: &str) -> RustTestArtifact<'static> {
         kind: RustTestBinaryKind::LIB,
         non_test_binaries: BTreeSet::new(),
         build_platform: BuildPlatform::Target,
-        invocation: TestBinaryInvocation::empty(),
+        invocation: TestBinaryInvocation::default(),
     }
 }
 

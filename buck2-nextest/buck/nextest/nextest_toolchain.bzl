@@ -27,44 +27,37 @@ NextestToolchainInfo = provider(
     },
 )
 
-def _system_nextest_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
+_COMMON_ATTRS = {
+    "config_file": attrs.option(attrs.source(), default = None),
+    "profile": attrs.option(attrs.string(), default = None),
+}
+
+def _toolchain_providers(ctx: AnalysisContext, nextest: RunInfo) -> list[Provider]:
     return [
         DefaultInfo(),
         NextestToolchainInfo(
-            nextest = RunInfo(args = [ctx.attrs.nextest]),
+            nextest = nextest,
             profile = ctx.attrs.profile,
             config_file = ctx.attrs.config_file,
         ),
     ]
 
+def _system_nextest_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
+    return _toolchain_providers(ctx, RunInfo(args = [ctx.attrs.nextest]))
+
 system_nextest_toolchain = rule(
     impl = _system_nextest_toolchain_impl,
-    attrs = {
-        "config_file": attrs.option(attrs.source(), default = None),
-        "nextest": attrs.string(default = "buck2-nextest"),
-        "profile": attrs.option(attrs.string(), default = None),
-    },
+    attrs = _COMMON_ATTRS | {"nextest": attrs.string(default = "buck2-nextest")},
     is_toolchain_rule = True,
     doc = "A `buck2-nextest` found on PATH.",
 )
 
 def _nextest_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
-    return [
-        DefaultInfo(),
-        NextestToolchainInfo(
-            nextest = ctx.attrs.nextest[RunInfo],
-            profile = ctx.attrs.profile,
-            config_file = ctx.attrs.config_file,
-        ),
-    ]
+    return _toolchain_providers(ctx, ctx.attrs.nextest[RunInfo])
 
 nextest_toolchain = rule(
     impl = _nextest_toolchain_impl,
-    attrs = {
-        "config_file": attrs.option(attrs.source(), default = None),
-        "nextest": attrs.exec_dep(providers = [RunInfo]),
-        "profile": attrs.option(attrs.string(), default = None),
-    },
+    attrs = _COMMON_ATTRS | {"nextest": attrs.exec_dep(providers = [RunInfo])},
     is_toolchain_rule = True,
     doc = "A `buck2-nextest` built or vendored as a target, materialized per action.",
 )

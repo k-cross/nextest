@@ -1275,92 +1275,52 @@ fn test_group_regex_match() {
 }
 
 mod without_graph {
-    use super::{default_known_groups, load_graph};
+    use super::default_known_groups;
     use nextest_filtering::{
         Filterset, FiltersetKind, ParseContext,
         errors::{FiltersetParseErrors, ParseSingleError},
     };
 
-    #[track_caller]
     fn parse_without_graph(input: &str) -> Result<Filterset, FiltersetParseErrors> {
         let cx = ParseContext::without_graph();
-        Filterset::parse(
-            input.to_owned(),
-            &cx,
-            FiltersetKind::Test,
-            &default_known_groups(),
-        )
+        let known_groups = default_known_groups();
+        Filterset::parse(input.to_owned(), &cx, FiltersetKind::Test, &known_groups)
     }
 
-    /// These predicates resolve against Cargo package metadata, which a
-    /// non-Cargo orchestrator doesn't have. They must say so rather than
-    /// silently matching nothing.
+    /// These resolve against Cargo package metadata, so they must be reported
+    /// rather than silently matching nothing.
     #[test]
     fn package_graph_predicates_are_rejected() {
-        for input in ["package(crate_a)", "deps(crate_a)", "rdeps(crate_a)"] {
-            let errors = parse_without_graph(input)
-                .expect_err("package graph predicates need a package graph");
-            assert_eq!(
-                errors.errors.len(),
-                1,
-                "`{input}` produces one error: {errors:?}"
-            );
+        for input in [
+            "package(crate_a)",
+            "deps(crate_a)",
+            "rdeps(crate_a)",
+            "test(foo) + (package(crate_a) & kind(lib))",
+        ] {
+            let errors = parse_without_graph(input).expect_err("a package graph is needed");
             assert!(
                 matches!(
-                    errors.errors[0],
-                    ParseSingleError::PackageGraphUnavailable(_)
+                    errors.errors[..],
+                    [ParseSingleError::PackageGraphUnavailable(_)]
                 ),
-                "for `{input}`, expected PackageGraphUnavailable, got {:?}",
-                errors.errors[0]
+                "for `{input}`, expected one PackageGraphUnavailable, got {errors:?}"
             );
         }
     }
 
-    /// Everything else compiles without a graph. In particular `binary()` and
-    /// `binary_id()` must not be rejected just because no names are known.
+    /// In particular, `binary()` and `binary_id()` must not be rejected just
+    /// because no names are known.
     #[test]
     fn other_predicates_compile() {
         for input in [
-            "test(foo)",
+            "test(foo) & !kind(test)",
             "binary(my-binary)",
             "binary_id(my-crate::my-binary)",
-            "kind(lib)",
             "platform(host)",
-            "all()",
-            "none()",
-            "test(foo) + binary(bar)",
-            "test(foo) & !kind(test)",
+            "all() - none()",
         ] {
             parse_without_graph(input)
                 .unwrap_or_else(|errors| panic!("`{input}` should compile: {errors:?}"));
         }
-    }
-
-    /// A package graph predicate nested inside a larger expression is still
-    /// reported, and reported once per occurrence.
-    #[test]
-    fn nested_package_predicate_is_reported() {
-        let errors = parse_without_graph("test(foo) + (package(crate_a) & kind(lib))")
-            .expect_err("nested package() still needs a graph");
-        assert_eq!(errors.errors.len(), 1, "exactly one error: {errors:?}");
-        assert!(matches!(
-            errors.errors[0],
-            ParseSingleError::PackageGraphUnavailable(_)
-        ));
-    }
-
-    /// With a graph, these same predicates keep working -- the new context is
-    /// the only thing that changes behavior.
-    #[test]
-    fn package_predicates_still_work_with_a_graph() {
-        let graph = load_graph();
-        let cx = ParseContext::new(&graph);
-        Filterset::parse(
-            "package(crate_a)".to_owned(),
-            &cx,
-            FiltersetKind::Test,
-            &default_known_groups(),
-        )
-        .expect("package() works when a graph is available");
     }
 }

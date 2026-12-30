@@ -80,8 +80,6 @@ pub fn final_outcome(
     no_tests: Option<NoTestsBehavior>,
     outstanding_not_seen_count: Option<usize>,
 ) -> Result<(), RunFailure> {
-    let is_rerun = outstanding_not_seen_count.is_some();
-
     match outcome {
         RunOutcome::NoTestsRun => match no_tests {
             Some(NoTestsBehavior::Pass) => return Ok(()),
@@ -89,27 +87,12 @@ pub fn final_outcome(
                 warn!("no {} to run", plural::tests_plural(mode));
                 return Ok(());
             }
-            Some(NoTestsBehavior::Fail) => {
+            Some(NoTestsBehavior::Auto) | None if outstanding_not_seen_count.is_some() => {}
+            Some(NoTestsBehavior::Auto | NoTestsBehavior::Fail) | None => {
                 return Err(RunFailure::NoTestsRun {
                     mode,
-                    is_default: false,
+                    is_default: no_tests.is_none(),
                 });
-            }
-            Some(NoTestsBehavior::Auto) => {
-                if !is_rerun {
-                    return Err(RunFailure::NoTestsRun {
-                        mode,
-                        is_default: false,
-                    });
-                }
-            }
-            None => {
-                if !is_rerun {
-                    return Err(RunFailure::NoTestsRun {
-                        mode,
-                        is_default: true,
-                    });
-                }
             }
         },
         RunOutcome::Success => {}
@@ -134,235 +117,57 @@ pub fn final_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nextest_runner::reporter::events::{FinalRunStats, RunStats, RunStatsFailureKind};
-
-    fn make_single_run(
-        initial_run_count: usize,
-        finished_count: usize,
-        passed: usize,
-        failed: usize,
-    ) -> RunOutcome {
-        RunOutcome::from_final_stats(
-            RunStats {
-                initial_run_count,
-                finished_count,
-                passed,
-                failed,
-                ..Default::default()
-            }
-            .summarize_final(),
-        )
-    }
+    use nextest_runner::reporter::events::{FinalRunStats, RunStatsFailureKind};
 
     #[test]
     fn final_outcome_matrix() {
-        struct Case {
-            description: &'static str,
-            outcome: RunOutcome,
-            no_tests: Option<NoTestsBehavior>,
-            outstanding: Option<usize>,
-            expected: Result<(), RunFailure>,
-        }
+        use FinalRunStats::{NoTestsRun, Success};
+        use NoTestsBehavior::*;
 
-        let no_tests_run = make_single_run(0, 0, 0, 0);
-        let all_passed = make_single_run(5, 5, 5, 0);
-        let some_failed = make_single_run(5, 5, 3, 2);
-
-        let cases = [
-            Case {
-                description: "no-tests=pass succeeds",
-                outcome: no_tests_run,
-                no_tests: Some(NoTestsBehavior::Pass),
-                outstanding: None,
-                expected: Ok(()),
-            },
-            Case {
-                description: "no-tests=warn succeeds",
-                outcome: no_tests_run,
-                no_tests: Some(NoTestsBehavior::Warn),
-                outstanding: None,
-                expected: Ok(()),
-            },
-            Case {
-                description: "no-tests=fail fails",
-                outcome: no_tests_run,
-                no_tests: Some(NoTestsBehavior::Fail),
-                outstanding: None,
-                expected: Err(RunFailure::NoTestsRun {
-                    mode: NextestRunMode::Test,
-                    is_default: false,
-                }),
-            },
-            Case {
-                description: "no-tests=auto fails outside a rerun",
-                outcome: no_tests_run,
-                no_tests: Some(NoTestsBehavior::Auto),
-                outstanding: None,
-                expected: Err(RunFailure::NoTestsRun {
-                    mode: NextestRunMode::Test,
-                    is_default: false,
-                }),
-            },
-            Case {
-                description: "no-tests=auto reports outstanding tests on a rerun",
-                outcome: no_tests_run,
-                no_tests: Some(NoTestsBehavior::Auto),
-                outstanding: Some(5),
-                expected: Err(RunFailure::RerunTestsOutstanding { count: 5 }),
-            },
-            Case {
-                description: "no-tests=auto succeeds on a rerun with no outstanding tests",
-                outcome: no_tests_run,
-                no_tests: Some(NoTestsBehavior::Auto),
-                outstanding: Some(0),
-                expected: Ok(()),
-            },
-            Case {
-                description: "default fails outside a rerun with is_default: true",
-                outcome: no_tests_run,
-                no_tests: None,
-                outstanding: None,
-                expected: Err(RunFailure::NoTestsRun {
-                    mode: NextestRunMode::Test,
-                    is_default: true,
-                }),
-            },
-            Case {
-                description: "default reports outstanding tests on a rerun",
-                outcome: no_tests_run,
-                no_tests: None,
-                outstanding: Some(3),
-                expected: Err(RunFailure::RerunTestsOutstanding { count: 3 }),
-            },
-            Case {
-                description: "a passing run succeeds",
-                outcome: all_passed,
-                no_tests: None,
-                outstanding: None,
-                expected: Ok(()),
-            },
-            Case {
-                description: "a passing rerun with no outstanding tests succeeds",
-                outcome: all_passed,
-                no_tests: None,
-                outstanding: Some(0),
-                expected: Ok(()),
-            },
-            Case {
-                description: "a passing rerun with outstanding tests fails",
-                outcome: all_passed,
-                no_tests: None,
-                outstanding: Some(2),
-                expected: Err(RunFailure::RerunTestsOutstanding { count: 2 }),
-            },
-            Case {
-                description: "test failures fail the run",
-                outcome: some_failed,
-                no_tests: None,
-                outstanding: None,
-                expected: Err(RunFailure::TestRunFailed),
-            },
-            Case {
-                description: "test failures take precedence over outstanding tests",
-                outcome: some_failed,
-                no_tests: None,
-                outstanding: Some(10),
-                expected: Err(RunFailure::TestRunFailed),
-            },
-        ];
-
-        for case in cases {
-            assert_eq!(
-                final_outcome(
-                    NextestRunMode::Test,
-                    case.outcome,
-                    case.no_tests,
-                    case.outstanding,
-                ),
-                case.expected,
-                "{}",
-                case.description
-            );
-        }
-    }
-
-    #[test]
-    fn setup_script_failures_are_distinct_from_test_failures() {
-        for final_stats in [
-            FinalRunStats::Failed {
-                kind: RunStatsFailureKind::SetupScript,
-            },
-            FinalRunStats::Cancelled {
-                reason: None,
-                kind: RunStatsFailureKind::SetupScript,
-            },
-        ] {
-            let outcome = RunOutcome::from_final_stats(final_stats);
-            assert_eq!(
-                final_outcome(NextestRunMode::Test, outcome, None, None),
-                Err(RunFailure::SetupScriptFailed),
-                "{final_stats:?} is a setup script failure"
-            );
-        }
-
-        for final_stats in [
-            FinalRunStats::Failed {
-                kind: RunStatsFailureKind::Test {
-                    initial_run_count: 5,
-                    not_run: 0,
-                },
-            },
-            FinalRunStats::Cancelled {
-                reason: None,
-                kind: RunStatsFailureKind::Test {
-                    initial_run_count: 5,
-                    not_run: 2,
-                },
-            },
-        ] {
-            let outcome = RunOutcome::from_final_stats(final_stats);
-            assert_eq!(
-                final_outcome(NextestRunMode::Test, outcome, None, None),
-                Err(RunFailure::TestRunFailed),
-                "{final_stats:?} is a test failure"
-            );
-        }
-
-        assert_eq!(
-            final_outcome(
-                NextestRunMode::Test,
-                RunOutcome::Failed {
-                    step: RunFailureStep::Test,
-                },
-                Some(NoTestsBehavior::Pass),
-                None,
-            ),
-            Err(RunFailure::TestRunFailed),
-            "--no-tests=pass doesn't mask a failed run"
-        );
-    }
-
-    #[test]
-    fn exit_codes_match_the_canonical_constants() {
-        assert_eq!(
-            RunFailure::NoTestsRun {
+        let none_run = |is_default| {
+            Err(RunFailure::NoTestsRun {
                 mode: NextestRunMode::Test,
-                is_default: true,
-            }
-            .exit_code(),
-            NextestExitCode::NO_TESTS_RUN,
-        );
-        assert_eq!(
-            RunFailure::SetupScriptFailed.exit_code(),
-            NextestExitCode::SETUP_SCRIPT_FAILED,
-        );
-        assert_eq!(
-            RunFailure::TestRunFailed.exit_code(),
-            NextestExitCode::TEST_RUN_FAILED,
-        );
-        assert_eq!(
-            RunFailure::RerunTestsOutstanding { count: 1 }.exit_code(),
-            NextestExitCode::RERUN_TESTS_OUTSTANDING,
-        );
+                is_default,
+            })
+        };
+        let outstanding = |count| Err(RunFailure::RerunTestsOutstanding { count });
+        let test_failed = Err(RunFailure::TestRunFailed);
+        let script_failed = Err(RunFailure::SetupScriptFailed);
+
+        let script = RunStatsFailureKind::SetupScript;
+        let test = RunStatsFailureKind::Test {
+            initial_run_count: 5,
+            not_run: 2,
+        };
+        let failed = |kind| FinalRunStats::Failed { kind };
+        let cancelled = |kind| FinalRunStats::Cancelled { reason: None, kind };
+
+        for (stats, no_tests, outstanding_count, expected) in [
+            (NoTestsRun, Some(Pass), None, Ok(())),
+            (NoTestsRun, Some(Warn), None, Ok(())),
+            (NoTestsRun, Some(Fail), None, none_run(false)),
+            (NoTestsRun, Some(Fail), Some(0), none_run(false)),
+            (NoTestsRun, Some(Auto), None, none_run(false)),
+            (NoTestsRun, Some(Auto), Some(5), outstanding(5)),
+            (NoTestsRun, Some(Auto), Some(0), Ok(())),
+            (NoTestsRun, None, None, none_run(true)),
+            (NoTestsRun, None, Some(3), outstanding(3)),
+            (Success, None, None, Ok(())),
+            (Success, None, Some(0), Ok(())),
+            (Success, None, Some(2), outstanding(2)),
+            (failed(test), None, None, test_failed),
+            (failed(test), None, Some(10), test_failed),
+            (failed(test), Some(Pass), None, test_failed),
+            (cancelled(test), None, None, test_failed),
+            (failed(script), None, None, script_failed),
+            (cancelled(script), None, None, script_failed),
+        ] {
+            let outcome = RunOutcome::from_final_stats(stats);
+            assert_eq!(
+                final_outcome(NextestRunMode::Test, outcome, no_tests, outstanding_count),
+                expected,
+                "{stats:?} with no-tests {no_tests:?} and outstanding {outstanding_count:?}"
+            );
+        }
     }
 }

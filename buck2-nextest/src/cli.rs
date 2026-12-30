@@ -3,31 +3,31 @@
 
 //! The command line Buck2's rule builds.
 //!
-//! Both commands are assembled by the `nextest_test` rule and run by Buck2 as
-//! ordinary actions, so this interface is between the rule and this binary
-//! rather than something a person types. The one part that has to be exactly
-//! right is the shape of the run command: Buck2 appends the test's `filter` as
-//! the final argument, so the command the rule emits ends with a bare
-//! `--listed-test` and the appended value binds to it.
+//! Buck2 appends a test's `filter` as the final argument of the run command, so
+//! the command the rule emits ends with a bare `--listed-test`.
 
 use crate::{
-    convert::{TargetInput, resolve_path, to_binary_list},
     errors::{ExpectedError, Result},
     list::list,
-    output::ListedTestFilter,
     pipeline::Context,
     project_root,
-    run_one::{TestSelection, run_one},
+    run_one::run_one,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Args, Parser, Subcommand};
-use nextest_session::{PlatformLibdir, PlatformLibdirUnavailable, WriteStr};
-use std::{collections::BTreeMap, fs};
+use iddqd::id_ord_map;
+use nextest_session::{
+    BinaryList, BuildPlatform, BuildPlatforms, NextestConfig, PackageId, PackageInfo,
+    PlatformLibdir, PlatformLibdirUnavailable, RustBinaryId, RustBuildMeta, RustTestBinary,
+    RustTestBinaryKind, TestBinaryInvocation, TestCaseName, UnfilteredTestCase,
+};
+use semver::Version;
+use std::{fs, sync::Arc};
 
 /// A nextest client for Buck2's internal test runner.
 #[derive(Debug, Parser)]
 #[command(name = "buck2-nextest", version, about, long_about = None)]
-pub struct App {
+pub(crate) struct App {
     #[command(subcommand)]
     command: Command,
 }
@@ -35,7 +35,7 @@ pub struct App {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// List the tests in a test binary, as JSON for Buck2's listing callback.
-    List(ListArgs),
+    List(TargetArgs),
 
     /// Run one test from a test binary, as JSON for Buck2's result callback.
     Run(RunArgs),
@@ -77,8 +77,14 @@ struct TargetArgs {
     project_root: Option<Utf8PathBuf>,
 
     /// The nextest profile to use.
-    #[arg(long, short = 'P', env = "NEXTEST_PROFILE", value_name = "PROFILE")]
-    profile: Option<String>,
+    #[arg(
+        long,
+        short = 'P',
+        env = "NEXTEST_PROFILE",
+        value_name = "PROFILE",
+        default_value = NextestConfig::DEFAULT_PROFILE
+    )]
+    profile: String,
 
     /// A nextest configuration file to read instead of the default.
     #[arg(long, value_name = "PATH")]
@@ -107,29 +113,21 @@ struct RustcLibdirArgs {
 impl RustcLibdirArgs {
     fn into_libdir(self, project_root: &Utf8Path) -> Result<Option<PlatformLibdir>> {
         if self.no_rustc_libdir {
-            return Ok(Some(PlatformLibdir::from_unavailable(
-                PlatformLibdirUnavailable::NOT_NEEDED,
-            )));
+            let not_needed = PlatformLibdirUnavailable::NOT_NEEDED;
+            return Ok(Some(PlatformLibdir::from_unavailable(not_needed)));
         }
         if let Some(path) = self.rustc_libdir {
-            let path = resolve_path(project_root, path);
-            return Ok(Some(PlatformLibdir::from_path(path)));
+            return Ok(Some(PlatformLibdir::from_path(project_root.join(path))));
         }
         let Some(path) = self.rustc_libdir_file else {
             return Ok(None);
         };
-        let path = resolve_path(project_root, path);
+        let path = project_root.join(path);
         match fs::read(&path) {
             Ok(output) => Ok(Some(PlatformLibdir::from_rustc_stdout(Some(output)))),
-            Err(error) => Err(ExpectedError::RustcLibdirReadError { path, error }),
+            Err(error) => Err(ExpectedError::RustcLibdirRead { path, error }),
         }
     }
-}
-
-#[derive(Debug, Args)]
-struct ListArgs {
-    #[command(flatten)]
-    target: TargetArgs,
 }
 
 #[derive(Debug, Args)]
@@ -149,7 +147,7 @@ struct TestArgs {
     /// Buck2 appends this value to the rule's command. The binary is not listed
     /// again.
     #[arg(long, value_name = "FILTER", value_parser = parse_listed_test)]
-    listed_test: Option<ListedTestFilter>,
+    listed_test: Option<UnfilteredTestCase>,
 
     /// The test to run, named exactly.
     ///
@@ -158,47 +156,32 @@ struct TestArgs {
     test_name: Option<String>,
 }
 
-impl TestArgs {
-    fn into_selection(self) -> TestSelection {
-        match (self.listed_test, self.test_name) {
-            (Some(listed), None) => TestSelection::Listed(listed),
-            (None, Some(name)) => TestSelection::Named(name),
-            (listed, name) => unreachable!(
-                "clap requires exactly one of --listed-test and --test-name, \
-                 got {listed:?} and {name:?}"
-            ),
-        }
-    }
-}
-
 impl App {
     /// Runs the requested command, returning the process exit code.
-    pub fn exec(self, writer: &mut dyn WriteStr, cli_args: Vec<String>) -> Result<i32> {
+    pub(crate) fn exec(self) -> Result<i32> {
         match self.command {
-            Command::List(args) => {
-                let cx = args.target.into_context()?;
-                list(&cx, writer)?;
+            Command::List(target) => {
+                list(&target.into_context(None)?)?;
                 Ok(0)
             }
-            Command::Run(args) => {
-                let selection = args.test.into_selection();
-                let cx = args.target.into_context()?;
-                run_one(&cx, selection, cli_args, writer)
+            Command::Run(RunArgs { target, test }) => {
+                let test_name = match (&test.listed_test, &test.test_name) {
+                    (Some(listed), None) => listed.name.clone(),
+                    (None, Some(name)) => TestCaseName::new(name),
+                    _ => unreachable!("clap requires exactly one of these, got {test:?}"),
+                };
+                run_one(&target.into_context(test.listed_test)?, test_name)
             }
         }
     }
 }
 
-fn parse_listed_test(value: &str) -> Result<ListedTestFilter, String> {
+fn parse_listed_test(value: &str) -> Result<UnfilteredTestCase, String> {
     serde_json::from_str(value)
         .map_err(|error| format!("not a filter written by `buck2-nextest list`: {error}"))
 }
 
-/// Splits a `KEY=VALUE` argument, which is how Buck2's rule passes a target's
-/// environment through.
-///
-/// The value may contain `=` and may be empty; only the first separator is
-/// meaningful, since a variable name cannot contain one.
+/// Splits a `KEY=VALUE` argument, whose value may contain `=` and may be empty.
 fn parse_env_pair(value: &str) -> Result<(String, String), String> {
     match value.split_once('=') {
         Some(("", _)) => Err(format!("`{value}` has an empty variable name")),
@@ -208,27 +191,50 @@ fn parse_env_pair(value: &str) -> Result<(String, String), String> {
 }
 
 impl TargetArgs {
-    /// Resolves the project root and converts the target into pipeline inputs.
-    fn into_context(self) -> Result<Context> {
+    /// Converts the target into the pipeline's inputs.
+    ///
+    /// Nextest models a test suite as a binary belonging to a package. Buck2's
+    /// equivalent is a target, so the label identifies both. The package's
+    /// directory is the one Buck2 ran this action in, since the paths Buck2
+    /// hands the test are relative to it.
+    fn into_context(self, listed_test: Option<UnfilteredTestCase>) -> Result<Context> {
         let cwd = project_root::current_dir()?;
         let project_root = project_root::resolve(self.project_root.as_deref(), &cwd)?;
-        let env: BTreeMap<String, String> = self.env.into_iter().collect();
-        let rustc_libdir = self.rustc_libdir.into_libdir(&project_root)?;
-        let binaries = to_binary_list(
-            TargetInput {
-                label: &self.label,
-                program: self.program,
+
+        let mut build_platforms = BuildPlatforms::new_with_no_target()?;
+        if let Some(libdir) = self.rustc_libdir.into_libdir(&project_root)? {
+            build_platforms.host.libdir = libdir;
+        }
+
+        let label = self.label;
+        let name = label.rsplit_once(':').map_or(&*label, |(_, name)| name);
+        let package = PackageInfo::new(
+            PackageId::new(&*label),
+            name.to_owned(),
+            Version::new(0, 0, 0),
+            cwd,
+        );
+        let binary = RustTestBinary {
+            id: RustBinaryId::new(&label),
+            path: project_root.join(self.program),
+            package_id: label.clone(),
+            kind: RustTestBinaryKind::TEST,
+            name: name.to_owned(),
+            build_platform: BuildPlatform::Target,
+            invocation: TestBinaryInvocation {
                 leading_args: self.args,
-                env,
-                cwd,
-                rustc_libdir,
+                env: self.env.into_iter().collect(),
+                known_tests: listed_test.map(|test| vec![test]),
             },
-            &project_root,
-        )?;
+        };
 
         Ok(Context {
-            label: self.label,
-            binaries,
+            binary_list: Arc::new(BinaryList {
+                rust_build_meta: RustBuildMeta::new(&project_root, &project_root, build_platforms),
+                rust_binaries: vec![binary],
+            }),
+            packages: id_ord_map! { package },
+            label,
             project_root,
             profile_name: self.profile,
             config_file: self.config_file,
@@ -239,180 +245,104 @@ impl TargetArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
-    use nextest_session::{RustTestKind, TestCaseName};
+    use nextest_session::RustTestKind;
 
-    fn parse(args: &[&str]) -> App {
-        App::try_parse_from(args).expect("arguments parse")
-    }
-
-    fn parse_run(test_args: &[&str]) -> Result<RunArgs, clap::Error> {
-        let args = [
-            &[
-                "buck2-nextest",
-                "run",
-                "--label",
-                "root//:demo",
-                "--program",
-                "out/demo",
-            ][..],
-            test_args,
-        ]
-        .concat();
-        let app = App::try_parse_from(args)?;
-        let Command::Run(args) = app.command else {
-            panic!("expected the run command");
-        };
-        Ok(args)
-    }
-
-    /// The shape the rule emits: `--listed-test` last, with Buck2's appended
-    /// filter binding to it.
-    #[test]
-    fn buck2_appends_the_filter_as_the_listed_test() {
-        let args = parse_run(&[
-            "--listed-test",
-            r#"{"name":"tests::adds_two_numbers","kind":"test","ignored":true}"#,
-        ])
-        .expect("arguments parse");
-
-        assert_eq!(
-            args.test.listed_test,
-            Some(ListedTestFilter {
-                name: TestCaseName::new("tests::adds_two_numbers"),
-                kind: RustTestKind::TEST,
-                ignored: true,
-            })
-        );
-        assert_eq!(args.test.test_name, None);
-        assert_eq!(args.target.label, "root//:demo");
-        assert_eq!(args.target.program, "out/demo");
+    fn parse_run(args: &[&str]) -> Result<RunArgs, clap::Error> {
+        let target = ["--label", "root//app:demo", "--program", "out/demo"];
+        let args = [&["buck2-nextest", "run"][..], &target, args].concat();
+        match App::try_parse_from(args)?.command {
+            Command::Run(args) => Ok(args),
+            Command::List(_) => panic!("expected the run command"),
+        }
     }
 
     /// Whatever `list` writes, `run` reads back as the same test.
     #[test]
     fn a_listed_filter_round_trips() {
-        let filter = ListedTestFilter {
+        let test_case = UnfilteredTestCase {
             name: TestCaseName::new(r#"--odd "name": test"#),
             kind: RustTestKind::BENCH,
-            ignored: false,
+            ignored: true,
         };
-        let encoded = serde_json::to_string(&filter).expect("the filter serializes");
-        let args = parse_run(&["--listed-test", &encoded]).expect("arguments parse");
-
-        assert_eq!(args.test.listed_test, Some(filter));
-    }
-
-    #[test]
-    fn a_listed_test_must_be_a_filter_from_the_listing() {
-        for value in [
-            "tests::adds_two_numbers",
-            r#"{"name":"tests::adds_two_numbers","kind":"test"}"#,
-            r#"{"name":"tests::adds_two_numbers","kind":"test","ignored":false,"extra":1}"#,
-        ] {
-            parse_run(&["--listed-test", value])
-                .expect_err(&format!("`{value}` is not a filter from the listing"));
-        }
-    }
-
-    /// A test name that looks like a flag still binds as a value.
-    #[test]
-    fn a_test_name_may_look_like_a_flag() {
-        let args = parse_run(&["--test-name", "--not-a-flag"]).expect("arguments parse");
-
-        assert_eq!(args.test.test_name.as_deref(), Some("--not-a-flag"));
-        assert_eq!(args.test.listed_test, None);
-    }
-
-    #[test]
-    fn exactly_one_test_is_selected() {
-        parse_run(&[]).expect_err("a test must be selected");
-        parse_run(&[
-            "--test-name",
-            "tests::adds_two_numbers",
-            "--listed-test",
-            r#"{"name":"tests::adds_two_numbers","kind":"test","ignored":false}"#,
-        ])
-        .expect_err("only one test may be selected");
-    }
-
-    #[test]
-    fn leading_args_accumulate_in_order() {
-        let app = parse(&[
-            "buck2-nextest",
-            "list",
-            "--label",
-            "root//app:tests",
-            "--program",
-            "out/tests",
-            "--arg",
-            "--first",
-            "--arg",
-            "--second",
-        ]);
-
-        let Command::List(args) = app.command else {
-            panic!("expected the list command");
-        };
-        assert_eq!(args.target.args, vec!["--first", "--second"]);
-    }
-
-    #[test]
-    fn the_toolchain_may_pin_a_profile_and_config_file() {
-        let app = parse(&[
-            "buck2-nextest",
-            "list",
-            "--label",
-            "root//:demo",
-            "--program",
-            "out/demo",
-            "-P",
-            "ci",
-            "--config-file",
-            "config/nextest.toml",
-        ]);
-
-        let Command::List(args) = app.command else {
-            panic!("expected the list command");
-        };
-        assert_eq!(args.target.profile.as_deref(), Some("ci"));
+        let filter = serde_json::to_string(&test_case).expect("the filter serializes");
         assert_eq!(
-            args.target.config_file.as_ref().map(|path| path.as_str()),
-            Some("config/nextest.toml")
+            filter,
+            r#"{"name":"--odd \"name\": test","kind":"bench","ignored":true}"#
         );
+
+        let args = parse_run(&["--listed-test", &filter]).expect("arguments parse");
+        assert_eq!(args.test.listed_test, Some(test_case));
+        assert_eq!(args.test.test_name, None);
     }
 
     #[test]
-    fn a_program_is_required() {
-        App::try_parse_from(["buck2-nextest", "list", "--label", "root//:demo"])
+    fn malformed_arguments_are_rejected() {
+        let listed = r#"{"name":"demo","kind":"test","ignored":false}"#;
+        for args in [
+            &[][..],
+            &["--test-name", "demo", "--listed-test", listed],
+            &["--listed-test", "demo"],
+            &["--listed-test", r#"{"name":"demo","kind":"test"}"#],
+            &[
+                "--listed-test",
+                r#"{"name":"demo","kind":"test","ignored":false,"extra":1}"#,
+            ],
+            &["--test-name", "demo", "--env", "no-equals-sign"],
+            &["--test-name", "demo", "--env", "=value"],
+        ] {
+            parse_run(args).expect_err(&format!("{args:?} is rejected"));
+        }
+        App::try_parse_from(["buck2-nextest", "list", "--label", "root//app:demo"])
             .expect_err("the program is required");
     }
 
     #[test]
-    fn env_pairs_parse_and_reject_malformed_values() {
+    fn arguments_become_pipeline_inputs() {
         let args = parse_run(&[
-            "--env",
-            "FIRST=1",
+            "--project-root",
+            "/project",
+            "--arg",
+            "--first",
+            "--arg",
+            "--second",
             "--env",
             "WITH_EQUALS=a=b=c",
             "--env",
             "EMPTY=",
+            "-P",
+            "ci",
+            "--config-file",
+            "config/nextest.toml",
             "--test-name",
-            "tests::demo",
+            "--not-a-flag",
         ])
-        .expect("valid env pairs parse");
+        .expect("arguments parse");
+        assert_eq!(args.test.test_name.as_deref(), Some("--not-a-flag"));
+
+        let cx = args.target.into_context(None).expect("the target converts");
+        assert_eq!(cx.profile_name, "ci");
+        assert_eq!(cx.config_file, Some("config/nextest.toml".into()));
+
+        let binary = &cx.binary_list.rust_binaries[0];
+        assert_eq!(binary.id.as_str(), "root//app:demo");
+        assert_eq!(binary.name, "demo");
+        assert_eq!(binary.path, cx.project_root.join("out/demo"));
+        assert_eq!(binary.invocation.leading_args, ["--first", "--second"]);
+        let env: Vec<_> = binary.invocation.env.iter().collect();
         assert_eq!(
-            args.target.env,
-            vec![
-                ("FIRST".to_owned(), "1".to_owned()),
-                ("WITH_EQUALS".to_owned(), "a=b=c".to_owned()),
-                ("EMPTY".to_owned(), String::new()),
+            env,
+            [
+                (&"EMPTY".to_owned(), &String::new()),
+                (&"WITH_EQUALS".to_owned(), &"a=b=c".to_owned()),
             ]
         );
 
-        for invalid in ["no-equals-sign", "=value"] {
-            parse_run(&["--env", invalid, "--test-name", "tests::demo"])
-                .expect_err(&format!("`{invalid}` is not a valid KEY=VALUE pair"));
-        }
+        let package = cx.packages.iter().next().expect("the package is present");
+        assert_eq!(package.id.repr(), binary.package_id);
+        let cwd = project_root::current_dir().expect("the current directory is known");
+        assert_eq!(
+            package.manifest_dir, cwd,
+            "tests run where Buck2 ran the action"
+        );
     }
 }

@@ -387,8 +387,7 @@ impl<'cfg> LibtestReporter<'cfg> {
         write!(
             out,
             r#"{{"type":"{kind}","event":"{eve}","name":"{}::{}"#,
-            suite_info.package.name.as_str(),
-            suite_info.binary_name,
+            suite_info.package.name, suite_info.binary_name,
         )
         .map_err(fmt_err)?;
 
@@ -476,9 +475,7 @@ impl<'cfg> LibtestReporter<'cfg> {
                 writeln!(
                     ib,
                     r#"{{"type":"{kind}","event":"{EVENT_IGNORED}","name":"{}::{}${}"}}"#,
-                    suite_info.package.name.as_str(),
-                    suite_info.binary_name,
-                    test_instance.test_name,
+                    suite_info.package.name, suite_info.binary_name, test_instance.test_name,
                 )
                 .map_err(fmt_err)?;
             }

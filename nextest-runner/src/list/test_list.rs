@@ -45,7 +45,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::{Borrow, Cow},
     collections::{BTreeMap, BTreeSet},
-    env::JoinPathsError,
     ffi::{OsStr, OsString},
     fmt,
     hash::{Hash, Hasher},
@@ -55,7 +54,7 @@ use std::{
 };
 use swrite::{SWrite, swrite};
 use tokio::{runtime::Runtime, time::MissedTickBehavior};
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// A Rust test binary built by Cargo. This artifact hasn't been run yet so there's no information
 /// about the tests within it.
@@ -95,9 +94,7 @@ pub struct RustTestArtifact<'g> {
 impl<'g> RustTestArtifact<'g> {
     /// Constructs a list of test binaries from the list of built binaries.
     ///
-    /// `packages` must contain an entry for every package ID referenced by
-    /// `binary_list`. Cargo-based callers build it from a `PackageGraph` with
-    /// [`PackageInfo::map_from_package_ids`].
+    /// `packages` must contain every package that `binary_list` refers to.
     pub fn from_binary_list(
         packages: &'g IdOrdMap<PackageInfo>,
         binary_list: Arc<BinaryList>,
@@ -112,7 +109,7 @@ impl<'g> RustTestArtifact<'g> {
                 continue;
             }
 
-            // Look up the package by package ID.
+            // Look up the executable by package ID.
             let package_id = PackageId::new(binary.package_id.clone());
             let package = packages.get(&package_id).ok_or_else(|| {
                 FromMessagesError::PackageInfoNotFound {
@@ -164,35 +161,6 @@ impl<'g> RustTestArtifact<'g> {
         Ok(binaries)
     }
 
-    /// Puts the build's library directories ahead of this binary's own value
-    /// for the dynamic library search path, if it states one.
-    ///
-    /// A binary's own value stands in for the one nextest inherited: the build
-    /// system is describing the environment its test needs. Nextest's
-    /// directories still have to come first for the binary to load libstd at
-    /// all.
-    fn prepend_build_dylib_paths(mut self, build_dylib_paths: &[Utf8PathBuf]) -> Self {
-        let var = dylib_path_envvar();
-        let Some(suite_value) = self.invocation.env.get_mut(var) else {
-            return self;
-        };
-        match join_dylib_paths(build_dylib_paths, std::env::split_paths(&*suite_value)) {
-            Ok(joined) => {
-                *suite_value = joined
-                    .into_string()
-                    .expect("joining UTF-8 paths produces UTF-8");
-            }
-            Err(error) => {
-                warn!(
-                    "failed to add `{suite_value}` from `{}` to {var}: {error}",
-                    self.binary_id,
-                );
-                self.invocation.env.remove(var);
-            }
-        }
-        self
-    }
-
     /// Returns a [`BinaryQuery`] corresponding to this test artifact.
     pub fn to_binary_query(&self) -> BinaryQuery<'_> {
         BinaryQuery {
@@ -233,23 +201,6 @@ impl<'g> RustTestArtifact<'g> {
             status,
         }
     }
-}
-
-/// Joins the build's library directories ahead of `rest` into a value for the
-/// dynamic library search path.
-fn join_dylib_paths(
-    build_dylib_paths: &[Utf8PathBuf],
-    rest: impl IntoIterator<Item = PathBuf>,
-) -> Result<OsString, JoinPathsError> {
-    std::env::join_paths(
-        build_dylib_paths
-            .iter()
-            .map(|path| Cow::Borrowed(path.as_os_str()))
-            .chain(
-                rest.into_iter()
-                    .map(|path| Cow::Owned(path.into_os_string())),
-            ),
-    )
 }
 
 /// Information about skipped tests and binaries.
@@ -315,7 +266,7 @@ impl<'g> TestList<'g> {
         I: IntoIterator<Item = RustTestArtifact<'g>>,
         I::IntoIter: Send,
     {
-        let (updated_dylib_path, build_dylib_paths) = Self::create_dylib_path(&rust_build_meta)?;
+        let updated_dylib_path = Self::create_dylib_path(&rust_build_meta)?;
         debug!(
             "updated {}: {}",
             dylib_path_envvar(),
@@ -337,10 +288,7 @@ impl<'g> TestList<'g> {
 
         let ecx = profile.filterset_ecx();
 
-        let test_artifacts: Vec<RustTestArtifact<'g>> = test_artifacts
-            .into_iter()
-            .map(|artifact| artifact.prepend_build_dylib_paths(&build_dylib_paths))
-            .collect();
+        let test_artifacts: Vec<RustTestArtifact<'g>> = test_artifacts.into_iter().collect();
         let parsed_binaries: Vec<ParsedTestBinary<'g>> = if test_artifacts.is_empty() {
             // No binaries to list, so skip all the fancy setup and progress
             // reporting done in the event loop below.
@@ -360,6 +308,12 @@ impl<'g> TestList<'g> {
                     let binary_match = filter.filter_binary_match(&binary_query, &ecx, bound);
                     match binary_match {
                         FilterBinaryMatch::Definite | FilterBinaryMatch::Possible => {
+                            if let Some(test_cases) = test_binary.invocation.known_tests.clone() {
+                                return Ok(ParsedTestBinary::Listed {
+                                    artifact: test_binary,
+                                    test_cases,
+                                });
+                            }
                             debug!(
                                 "executing test binary to obtain test list \
                             (match result is {binary_match:?}): {}",
@@ -420,127 +374,7 @@ impl<'g> TestList<'g> {
         };
 
         // Phase 2: apply test-level filters and build suites.
-        let rust_suites = Self::filter_parsed_binaries(
-            parsed_binaries,
-            filter,
-            partitioner_builder,
-            profile,
-            &ecx,
-            bound,
-        );
-
-        Ok(Self::from_suites(
-            rust_suites,
-            filter.mode(),
-            workspace_root,
-            env,
-            rust_build_meta,
-            updated_dylib_path,
-        ))
-    }
-
-    /// Creates a new test list from test cases already known to be in each
-    /// binary, filtering them exactly as [`Self::new`] does.
-    ///
-    /// No binary is executed, so nothing checks that a test case exists. One
-    /// that doesn't is still run, and libtest then runs nothing and succeeds.
-    #[expect(clippy::too_many_arguments)]
-    pub fn new_with_known_tests<I>(
-        test_artifacts: I,
-        rust_build_meta: RustBuildMeta<TestListState>,
-        filter: &TestFilter,
-        partitioner_builder: Option<&PartitionerBuilder>,
-        workspace_root: Utf8PathBuf,
-        env: EnvironmentMap,
-        profile: &impl ListProfile,
-        bound: FilterBound,
-    ) -> Result<Self, CreateTestListError>
-    where
-        I: IntoIterator<Item = (RustTestArtifact<'g>, IdOrdMap<UnfilteredTestCase>)>,
-    {
-        let (updated_dylib_path, build_dylib_paths) = Self::create_dylib_path(&rust_build_meta)?;
-        let ecx = profile.filterset_ecx();
-
-        let parsed_binaries = test_artifacts
-            .into_iter()
-            .map(|(test_binary, test_cases)| {
-                let test_binary = test_binary.prepend_build_dylib_paths(&build_dylib_paths);
-                let binary_match =
-                    filter.filter_binary_match(&test_binary.to_binary_query(), &ecx, bound);
-                match binary_match {
-                    FilterBinaryMatch::Definite | FilterBinaryMatch::Possible => {
-                        debug!(
-                            "using known test cases for binary \
-                            (match result is {binary_match:?}): {}",
-                            test_binary.binary_id,
-                        );
-                        ParsedTestBinary::Listed {
-                            artifact: test_binary,
-                            test_cases: test_cases.into_iter().collect(),
-                        }
-                    }
-                    FilterBinaryMatch::Mismatch { reason } => {
-                        debug!("skipping test binary: {reason}: {}", test_binary.binary_id);
-                        Self::make_skipped(test_binary, reason)
-                    }
-                }
-            })
-            .collect();
-
-        let rust_suites = Self::filter_parsed_binaries(
-            parsed_binaries,
-            filter,
-            partitioner_builder,
-            profile,
-            &ecx,
-            bound,
-        );
-
-        Ok(Self::from_suites(
-            rust_suites,
-            filter.mode(),
-            workspace_root,
-            env,
-            rust_build_meta,
-            updated_dylib_path,
-        ))
-    }
-
-    /// Assembles a test list from its filtered suites.
-    fn from_suites(
-        rust_suites: IdOrdMap<RustTestSuite<'g>>,
-        mode: NextestRunMode,
-        workspace_root: Utf8PathBuf,
-        env: EnvironmentMap,
-        rust_build_meta: RustBuildMeta<TestListState>,
-        updated_dylib_path: OsString,
-    ) -> Self {
-        let test_count = rust_suites
-            .iter()
-            .map(|suite| suite.status.test_count())
-            .sum();
-
-        Self {
-            rust_suites,
-            mode,
-            workspace_root,
-            env,
-            rust_build_meta,
-            updated_dylib_path,
-            test_count,
-            skip_counts: OnceLock::new(),
-        }
-    }
-
-    /// Applies test-level filters and partitioning.
-    fn filter_parsed_binaries(
-        parsed_binaries: Vec<ParsedTestBinary<'g>>,
-        filter: &TestFilter,
-        partitioner_builder: Option<&PartitionerBuilder>,
-        profile: &impl ListProfile,
-        ecx: &EvalContext<'_>,
-        bound: FilterBound,
-    ) -> IdOrdMap<RustTestSuite<'g>> {
+        //
         // If the CLI filter uses group() predicates, precompute group
         // memberships first so that group() evaluates correctly in a
         // single pass (no re-evaluation needed).
@@ -552,9 +386,24 @@ impl<'g> TestList<'g> {
         };
         let groups = group_membership.as_ref().map(|g| g as &dyn GroupLookup);
 
-        let mut rust_suites = Self::build_suites(parsed_binaries, filter, ecx, bound, groups);
+        let mut rust_suites = Self::build_suites(parsed_binaries, filter, &ecx, bound, groups);
         Self::apply_partitioning(&mut rust_suites, partitioner_builder);
-        rust_suites
+
+        let test_count = rust_suites
+            .iter()
+            .map(|suite| suite.status.test_count())
+            .sum();
+
+        Ok(Self {
+            rust_suites,
+            mode: filter.mode(),
+            workspace_root,
+            env,
+            rust_build_meta,
+            updated_dylib_path,
+            test_count,
+            skip_counts: OnceLock::new(),
+        })
     }
 
     /// Creates a new test list with the given binary names and outputs.
@@ -572,12 +421,11 @@ impl<'g> TestList<'g> {
         ecx: &EvalContext<'_>,
         bound: FilterBound,
     ) -> Result<Self, CreateTestListError> {
-        let (updated_dylib_path, build_dylib_paths) = Self::create_dylib_path(&rust_build_meta)?;
+        let updated_dylib_path = Self::create_dylib_path(&rust_build_meta)?;
 
         let parsed_binaries = test_bin_outputs
             .into_iter()
             .map(|(test_binary, non_ignored, ignored)| {
-                let test_binary = test_binary.prepend_build_dylib_paths(&build_dylib_paths);
                 let binary_query = test_binary.to_binary_query();
                 let binary_match = filter.filter_binary_match(&binary_query, ecx, bound);
                 match binary_match {
@@ -601,14 +449,21 @@ impl<'g> TestList<'g> {
 
         Self::apply_partitioning(&mut rust_suites, partitioner_builder);
 
-        Ok(Self::from_suites(
+        let test_count = rust_suites
+            .iter()
+            .map(|suite| suite.status.test_count())
+            .sum();
+
+        Ok(Self {
             rust_suites,
-            filter.mode(),
+            mode: filter.mode(),
             workspace_root,
             env,
             rust_build_meta,
             updated_dylib_path,
-        ))
+            test_count,
+            skip_counts: OnceLock::new(),
+        })
     }
 
     /// Reconstructs a TestList from archived summary data.
@@ -629,8 +484,12 @@ impl<'g> TestList<'g> {
         // Construct an empty environment map - we don't need it for replay.
         let env = EnvironmentMap::empty();
 
+        // For replay, we don't need the actual dylib path since we're not executing tests.
+        let updated_dylib_path = OsString::new();
+
         // Build test suites from the summary.
         let mut rust_suites = IdOrdMap::new();
+        let mut test_count = 0;
 
         for (binary_id, suite_summary) in &summary.rust_suites {
             // Look up the package by package_id.
@@ -662,6 +521,8 @@ impl<'g> TestList<'g> {
                     })
                     .collect();
 
+                test_count += test_cases.len();
+
                 // LISTED or any other status should be treated as listed.
                 RustTestSuiteStatus::Listed {
                     test_cases: DebugIgnore(test_cases),
@@ -677,25 +538,23 @@ impl<'g> TestList<'g> {
                 non_test_binaries: BTreeSet::new(), // Not stored in summary.
                 cwd: suite_summary.cwd.clone(),
                 build_platform: suite_summary.binary.build_platform,
-                // Not carried in the summary format; see
-                // `TestBinaryInvocation::warn_if_unrepresentable`, which is what
-                // keeps a non-empty one from being written out unnoticed.
-                invocation: TestBinaryInvocation::empty(),
+                invocation: TestBinaryInvocation::default(), // Not stored in summary.
                 status,
             };
 
             let _ = rust_suites.insert_unique(suite);
         }
 
-        // For replay, we don't need the actual dylib path since we're not executing tests.
-        Ok(Self::from_suites(
+        Ok(Self {
             rust_suites,
             mode,
             workspace_root,
             env,
             rust_build_meta,
-            OsString::new(),
-        ))
+            updated_dylib_path,
+            test_count,
+            skip_counts: OnceLock::new(),
+        })
     }
 
     /// Returns the total number of tests across all binaries.
@@ -890,21 +749,33 @@ impl<'g> TestList<'g> {
     ///
     /// This is primarily for use in tests where a placeholder test list is needed.
     pub fn empty() -> Self {
-        Self::from_suites(
-            IdOrdMap::new(),
-            NextestRunMode::Test,
-            Utf8PathBuf::new(),
-            EnvironmentMap::empty(),
-            RustBuildMeta::empty(),
-            OsString::new(),
-        )
+        Self {
+            test_count: 0,
+            mode: NextestRunMode::Test,
+            workspace_root: Utf8PathBuf::new(),
+            rust_build_meta: RustBuildMeta::empty(),
+            env: EnvironmentMap::empty(),
+            updated_dylib_path: OsString::new(),
+            rust_suites: IdOrdMap::new(),
+            skip_counts: OnceLock::new(),
+        }
     }
 
     pub(crate) fn create_dylib_path(
         rust_build_meta: &RustBuildMeta<TestListState>,
-    ) -> Result<(OsString, Vec<Utf8PathBuf>), CreateTestListError> {
-        let mut inherited = dylib_path();
+    ) -> Result<OsString, CreateTestListError> {
+        let dylib_path = dylib_path();
+        let dylib_path_is_empty = dylib_path.is_empty();
         let new_paths = rust_build_meta.dylib_paths();
+
+        let mut updated_dylib_path: Vec<PathBuf> =
+            Vec::with_capacity(dylib_path.len() + new_paths.len());
+        updated_dylib_path.extend(
+            new_paths
+                .iter()
+                .map(|path| path.clone().into_std_path_buf()),
+        );
+        updated_dylib_path.extend(dylib_path);
 
         // On macOS, these are the defaults when DYLD_FALLBACK_LIBRARY_PATH isn't set or set to an
         // empty string. (This is relevant if nextest is invoked as its own process and not
@@ -912,18 +783,16 @@ impl<'g> TestList<'g> {
         //
         // This copies the logic from
         // https://cs.github.com/rust-lang/cargo/blob/7d289b171183578d45dcabc56db6db44b9accbff/src/cargo/core/compiler/compilation.rs#L292.
-        if cfg!(target_os = "macos") && inherited.is_empty() {
+        if cfg!(target_os = "macos") && dylib_path_is_empty {
             if let Some(home) = home::home_dir() {
-                inherited.push(home.join("lib"));
+                updated_dylib_path.push(home.join("lib"));
             }
-            inherited.push("/usr/local/lib".into());
-            inherited.push("/usr/lib".into());
+            updated_dylib_path.push("/usr/local/lib".into());
+            updated_dylib_path.push("/usr/lib".into());
         }
 
-        match join_dylib_paths(&new_paths, inherited) {
-            Ok(joined) => Ok((joined, new_paths)),
-            Err(error) => Err(CreateTestListError::dylib_join_paths(new_paths, error)),
-        }
+        std::env::join_paths(updated_dylib_path)
+            .map_err(move |error| CreateTestListError::dylib_join_paths(new_paths, error))
     }
 
     /// Parses test binary output into a [`ParsedTestBinary`] without
@@ -1597,18 +1466,18 @@ impl RustTestArtifact<'_> {
     }
 }
 
-/// A test binary whose test cases are known but have not yet been filtered.
+/// A test binary whose output has been parsed but whose tests have not yet
+/// been filtered.
 ///
 /// This is the intermediate representation between the parsing and filtering
 /// phases of test list construction.
 enum ParsedTestBinary<'g> {
-    /// The binary's test cases are known, either from executing it or from the
-    /// caller.
+    /// The binary's test cases are known, usually from executing it.
     Listed {
         /// The original test artifact.
         artifact: RustTestArtifact<'g>,
 
-        /// Test cases without filter results.
+        /// Parsed test cases without filter results.
         test_cases: Vec<UnfilteredTestCase>,
     },
 
@@ -1624,9 +1493,10 @@ enum ParsedTestBinary<'g> {
 
 /// A test case within a test binary, before filtering has been applied.
 ///
-/// Unlike [`RustTestCaseSummary`], this has no `filter_match`, since the
-/// filter has not been applied yet.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Unlike [`RustTestCaseSummary`], this type has no `filter_match` field
+/// because the filter result has not been computed yet.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnfilteredTestCase {
     /// The name of the test case.
     pub name: TestCaseName,
@@ -1639,14 +1509,6 @@ pub struct UnfilteredTestCase {
     /// Must be accurate even for a test that runs, since an ignored test is
     /// run with `--ignored`.
     pub ignored: bool,
-}
-
-impl IdOrdItem for UnfilteredTestCase {
-    type Key<'a> = &'a TestCaseName;
-    fn key(&self) -> Self::Key<'_> {
-        &self.name
-    }
-    id_upcast!();
 }
 
 /// Serializable information about the status of and test cases within a test suite.
@@ -1794,6 +1656,7 @@ impl<'a> TestInstance<'a> {
         extra_args: &[String],
         interceptor: &Interceptor,
     ) -> TestCommand {
+        // TODO: non-rust tests
         let cli = self.compute_cli(ctx, test_list, wrapper_script, extra_args);
 
         let lctx = LocalExecuteContext {
@@ -2122,10 +1985,7 @@ mod tests {
     use super::*;
     use crate::{
         cargo_config::{TargetDefinitionLocation, TargetTriple, TargetTripleSource},
-        config::{
-            core::NextestConfig,
-            scripts::{ScriptCommand, ScriptCommandEnvMap, ScriptCommandRelativeTo},
-        },
+        config::scripts::{ScriptCommand, ScriptCommandEnvMap, ScriptCommandRelativeTo},
         list::{
             SerializableFormat,
             test_helpers::{
@@ -2136,7 +1996,6 @@ mod tests {
         target_runner::PlatformRunnerSource,
         test_filter::{RunIgnored, TestFilterPatterns},
     };
-    use camino_tempfile::Utf8TempDir;
     use iddqd::id_ord_map;
     use indoc::indoc;
     use nextest_filtering::{CompiledExpr, Filterset, FiltersetKind, KnownGroups, ParseContext};
@@ -2196,7 +2055,7 @@ mod tests {
             kind: RustTestBinaryKind::LIB,
             non_test_binaries: BTreeSet::new(),
             build_platform: BuildPlatform::Target,
-            invocation: TestBinaryInvocation::empty(),
+            invocation: TestBinaryInvocation::default(),
         };
 
         let skipped_binary_name = "skipped-binary".to_owned();
@@ -2210,7 +2069,7 @@ mod tests {
             kind: RustTestBinaryKind::PROC_MACRO,
             non_test_binaries: BTreeSet::new(),
             build_platform: BuildPlatform::Host,
-            invocation: TestBinaryInvocation::empty(),
+            invocation: TestBinaryInvocation::default(),
         };
 
         let fake_triple = TargetTriple {
@@ -2317,13 +2176,13 @@ mod tests {
                     },
                     cwd: fake_cwd.clone(),
                     build_platform: BuildPlatform::Target,
+                    invocation: TestBinaryInvocation::default(),
                     package: package_info(),
                     binary_name: fake_binary_name,
                     binary_id: fake_binary_id,
                     binary_path: "/fake/binary".into(),
                     kind: RustTestBinaryKind::LIB,
                     non_test_binaries: BTreeSet::new(),
-                    invocation: TestBinaryInvocation::empty(),
                 },
                 RustTestSuite {
                     status: RustTestSuiteStatus::Skipped {
@@ -2331,13 +2190,13 @@ mod tests {
                     },
                     cwd: fake_cwd,
                     build_platform: BuildPlatform::Host,
+                    invocation: TestBinaryInvocation::default(),
                     package: package_info(),
                     binary_name: skipped_binary_name,
                     binary_id: skipped_binary_id,
                     binary_path: "/fake/skipped-binary".into(),
                     kind: RustTestBinaryKind::PROC_MACRO,
                     non_test_binaries: BTreeSet::new(),
-                    invocation: TestBinaryInvocation::empty(),
                 },
             }
         );
@@ -2569,7 +2428,7 @@ mod tests {
             kind: RustTestBinaryKind::LIB,
             non_test_binaries: BTreeSet::new(),
             build_platform: BuildPlatform::Target,
-            invocation: TestBinaryInvocation::empty(),
+            invocation: TestBinaryInvocation::default(),
         };
 
         let fake_host_libdir = "/home/fake/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/lib";
@@ -2618,321 +2477,15 @@ mod tests {
         }
     }
 
-    /// Known test cases must produce the same suites as listing the same tests,
-    /// since callers use the two interchangeably. Binary-level filtering and the
-    /// profile's default filter apply to both.
-    /// A workspace whose `.config/nextest.toml` is `config_contents`, and what
-    /// building a test list under it needs.
-    struct KnownTestsSetup {
-        _workspace: Utf8TempDir,
-        config: NextestConfig,
-        build_platforms: BuildPlatforms,
-    }
-
-    impl KnownTestsSetup {
-        fn new(config_contents: &str) -> Self {
-            let workspace = Utf8TempDir::new().expect("created temp dir");
-            std::fs::create_dir(workspace.path().join(".config")).expect("created .config");
-            std::fs::write(
-                workspace.path().join(".config/nextest.toml"),
-                config_contents,
-            )
-            .expect("wrote config");
-
-            let config = NextestConfig::from_sources(
-                workspace.path(),
-                &ParseContext::without_graph(),
-                None,
-                &[][..],
-                &Default::default(),
-            )
-            .expect("config is valid");
-
-            Self {
-                _workspace: workspace,
-                config,
-                build_platforms: simple_build_meta().build_platforms,
-            }
-        }
-
-        fn profile(&self) -> EvaluatableProfile<'_> {
-            self.config
-                .profile(NextestConfig::DEFAULT_PROFILE)
-                .expect("default profile exists")
-                .apply_build_platforms(&self.build_platforms)
-        }
-
-        fn artifact(
-            &self,
-            binary_name: &str,
-            build_platform: BuildPlatform,
-        ) -> RustTestArtifact<'static> {
-            RustTestArtifact {
-                build_platform,
-                ..make_test_artifact(&format!("fake-package::{binary_name}"))
-            }
-        }
-    }
-
-    fn known_test_case(name: &str, kind: RustTestKind, ignored: bool) -> UnfilteredTestCase {
-        UnfilteredTestCase {
-            name: TestCaseName::new(name),
-            kind,
-            ignored,
-        }
-    }
-
-    fn filter_matches(test_list: &TestList<'_>) -> BTreeMap<String, FilterMatch> {
-        test_list
-            .iter_tests()
-            .map(|test| (test.name.to_string(), test.test_info.filter_match))
-            .collect()
-    }
-
+    /// A suite's leading args go after the binary, with the libtest arguments
+    /// still last. Its own dynamic library path goes after the build's.
     #[test]
-    fn known_tests_match_listed_tests() {
-        let setup = KnownTestsSetup::new(
-            "[profile.default]\ndefault-filter = 'not test(=tests::outside_default)'\n",
-        );
-        let profile = setup.profile();
-        let pcx = ParseContext::without_graph();
-
-        let test_filter = TestFilter::new(
-            NextestRunMode::Test,
-            RunIgnored::Default,
-            TestFilterPatterns::default(),
-            vec![
-                Filterset::parse(
-                    "platform(target)".to_owned(),
-                    &pcx,
-                    FiltersetKind::Test,
-                    &KnownGroups::Known {
-                        custom_groups: HashSet::new(),
-                    },
-                )
-                .expect("filterset is valid"),
-            ],
-        )
-        .expect("filter is valid");
-
-        let non_ignored_output = indoc! {"
-            tests::runs: test
-            tests::outside_default: test
-            tests::ignored: test
-            benches::bench: benchmark
-        "};
-        let ignored_output = indoc! {"
-            tests::ignored: test
-        "};
-        let ecx = profile.filterset_ecx();
-        let listed = TestList::new_with_outputs(
-            [
-                (
-                    setup.artifact("binary", BuildPlatform::Target),
-                    &non_ignored_output,
-                    &ignored_output,
-                ),
-                (setup.artifact("host-only", BuildPlatform::Host), &"", &""),
-            ],
-            Utf8PathBuf::from("/fake/path"),
-            simple_build_meta(),
-            &test_filter,
-            None,
-            EnvironmentMap::empty(),
-            &ecx,
-            FilterBound::DefaultSet,
-        )
-        .expect("valid output");
-
-        let known = TestList::new_with_known_tests(
-            [
-                (
-                    setup.artifact("binary", BuildPlatform::Target),
-                    id_ord_map! {
-                        known_test_case("tests::runs", RustTestKind::TEST, false),
-                        known_test_case("tests::outside_default", RustTestKind::TEST, false),
-                        known_test_case("tests::ignored", RustTestKind::TEST, true),
-                        known_test_case("benches::bench", RustTestKind::BENCH, false),
-                    },
-                ),
-                (
-                    setup.artifact("host-only", BuildPlatform::Host),
-                    IdOrdMap::new(),
-                ),
-            ],
-            simple_build_meta(),
-            &test_filter,
-            None,
-            Utf8PathBuf::from("/fake/path"),
-            EnvironmentMap::empty(),
-            &profile,
-            FilterBound::DefaultSet,
-        )
-        .expect("known tests produce a test list");
-
-        assert_eq!(known.rust_suites, listed.rust_suites);
-        assert_eq!(known.test_count(), listed.test_count());
-
-        assert_eq!(
-            filter_matches(&known),
-            BTreeMap::from([
-                ("benches::bench".to_owned(), FilterMatch::Matches),
-                (
-                    "tests::ignored".to_owned(),
-                    FilterMatch::Mismatch {
-                        reason: MismatchReason::Ignored,
-                    },
-                ),
-                (
-                    "tests::outside_default".to_owned(),
-                    FilterMatch::Mismatch {
-                        reason: MismatchReason::DefaultFilter,
-                    },
-                ),
-                ("tests::runs".to_owned(), FilterMatch::Matches),
-            ]),
-        );
-
-        let host_only = known
-            .get_suite(&RustBinaryId::new("fake-package::host-only"))
-            .expect("the host-only suite exists");
-        assert_eq!(
-            host_only.status,
-            RustTestSuiteStatus::Skipped {
-                reason: BinaryMismatchReason::Expression,
-            },
-        );
-    }
-
-    /// A `group()` predicate makes filtering precompute group memberships
-    /// first. That step is only reached through the shared filtering path, so
-    /// known tests must go through it too.
-    #[test]
-    fn known_tests_support_group_predicates() {
-        let setup = KnownTestsSetup::new(indoc! {r#"
-            [[profile.default.overrides]]
-            filter = "test(=tests::serial)"
-            test-group = "serial"
-
-            [test-groups.serial]
-            max-threads = 1
-        "#});
-        let profile = setup.profile();
-        let pcx = ParseContext::without_graph();
-
-        let test_filter = TestFilter::new(
-            NextestRunMode::Test,
-            RunIgnored::Default,
-            TestFilterPatterns::default(),
-            vec![
-                Filterset::parse(
-                    "group(serial)".to_owned(),
-                    &pcx,
-                    FiltersetKind::Test,
-                    &KnownGroups::Known {
-                        custom_groups: HashSet::from(["serial".to_owned()]),
-                    },
-                )
-                .expect("filterset is valid"),
-            ],
-        )
-        .expect("filter is valid");
-        assert!(
-            test_filter.has_group_predicates(),
-            "the filter uses group(), which is what this test is about"
-        );
-
-        let known = TestList::new_with_known_tests(
-            [(
-                setup.artifact("binary", BuildPlatform::Target),
-                id_ord_map! {
-                    known_test_case("tests::serial", RustTestKind::TEST, false),
-                    known_test_case("tests::parallel", RustTestKind::TEST, false),
-                },
-            )],
-            simple_build_meta(),
-            &test_filter,
-            None,
-            Utf8PathBuf::from("/fake/path"),
-            EnvironmentMap::empty(),
-            &profile,
-            FilterBound::All,
-        )
-        .expect("known tests produce a test list");
-
-        assert_eq!(
-            filter_matches(&known),
-            BTreeMap::from([
-                (
-                    "tests::parallel".to_owned(),
-                    FilterMatch::Mismatch {
-                        reason: MismatchReason::Expression,
-                    },
-                ),
-                ("tests::serial".to_owned(), FilterMatch::Matches),
-            ]),
-        );
-    }
-
-    /// The libtest arguments must stay last, so a suite's leading args go
-    /// between the binary path and them. Wrappers stay in front of everything,
-    /// and an empty invocation, which every Cargo suite has, adds nothing.
-    #[test]
-    fn invocation_leading_args_precede_libtest_args() {
-        struct Case {
-            description: &'static str,
-            leading_args: &'static [&'static str],
-            ignored: bool,
-            extra_args: &'static [&'static str],
-            expected: &'static [&'static str],
-        }
-
-        let cases = [
-            Case {
-                description: "leading args come after the binary and before the libtest args",
-                leading_args: &["--buck-arg", "value"],
-                ignored: false,
-                extra_args: &[],
-                expected: &[
-                    "/fake/binary",
-                    "--buck-arg",
-                    "value",
-                    "--exact",
-                    "tests::foo",
-                    "--nocapture",
-                ],
-            },
-            Case {
-                description: "run-extra-args stay last",
-                leading_args: &["--buck-arg", "value"],
-                ignored: false,
-                extra_args: &["--extra"],
-                expected: &[
-                    "/fake/binary",
-                    "--buck-arg",
-                    "value",
-                    "--exact",
-                    "tests::foo",
-                    "--nocapture",
-                    "--extra",
-                ],
-            },
-            Case {
-                description: "an empty invocation adds nothing",
-                leading_args: &[],
-                ignored: true,
-                extra_args: &[],
-                expected: &[
-                    "/fake/binary",
-                    "--exact",
-                    "tests::foo",
-                    "--nocapture",
-                    "--ignored",
-                ],
-            },
-        ];
-
-        let test_list = TestList::empty();
+    fn invocation_applies_to_commands() {
+        let test_list = TestList {
+            rust_build_meta: simple_build_meta(),
+            updated_dylib_path: "/inherited".into(),
+            ..TestList::empty()
+        };
         let version_env_vars = VersionEnvVars {
             current_version: semver::Version::new(0, 0, 0),
             required_version: None,
@@ -2945,99 +2498,65 @@ mod tests {
             double_spawn: &DoubleSpawnInfo::disabled(),
             target_runner: &TargetRunner::empty(),
         };
-        let name = TestCaseName::new("tests::foo");
+        let libtest_args = ["--exact", "tests::foo", "--nocapture"];
+        let suite_paths = std::env::join_paths(["/suite/a", "/suite/b"]).expect("paths are valid");
+        let suite_paths = suite_paths.to_str().expect("paths are UTF-8");
 
-        for case in cases {
-            let suite = RustTestSuite {
-                binary_id: RustBinaryId::new("fake-package::fake-binary"),
-                binary_path: "/fake/binary".into(),
-                package: package_info(),
-                binary_name: "fake-binary".to_owned(),
-                kind: RustTestBinaryKind::TEST,
-                cwd: "/fake/cwd".into(),
-                build_platform: BuildPlatform::Target,
-                non_test_binaries: BTreeSet::new(),
-                invocation: TestBinaryInvocation {
-                    leading_args: case
-                        .leading_args
-                        .iter()
-                        .map(|&arg| arg.to_owned())
-                        .collect(),
-                    ..TestBinaryInvocation::empty()
-                },
-                status: RustTestSuiteStatus::Listed {
-                    test_cases: DebugIgnore(IdOrdMap::new()),
-                },
-            };
-            let test_info = RustTestCaseSummary {
-                kind: Some(RustTestKind::TEST),
-                ignored: case.ignored,
-                filter_match: FilterMatch::Matches,
-            };
+        for (leading_args, dylib_path, ignored, last_arg, expected_dylib_paths) in [
+            (
+                &["--leading", "value"][..],
+                Some(suite_paths),
+                false,
+                "--extra",
+                &["/fake/libdir", "/suite/a", "/suite/b"][..],
+            ),
+            (&[], None, true, "--ignored", &["/inherited"]),
+        ] {
+            let mut artifact = make_test_artifact("fake-package::binary");
+            artifact.invocation.leading_args =
+                leading_args.iter().map(|&arg| arg.to_owned()).collect();
+            artifact.invocation.env = dylib_path
+                .map(|path| (dylib_path_envvar().to_owned(), path.to_owned()))
+                .into_iter()
+                .collect();
+            let suite = artifact.into_test_suite(RustTestSuiteStatus::Listed {
+                test_cases: DebugIgnore(IdOrdMap::new()),
+            });
             let instance = TestInstance {
-                name: &name,
+                name: &TestCaseName::new("tests::foo"),
                 suite_info: &suite,
-                test_info: &test_info,
+                test_info: &RustTestCaseSummary {
+                    kind: Some(RustTestKind::TEST),
+                    ignored,
+                    filter_match: FilterMatch::Matches,
+                },
             };
-            let extra_args: Vec<String> =
-                case.extra_args.iter().map(|&arg| arg.to_owned()).collect();
+            let extra_args = if ignored {
+                vec![]
+            } else {
+                vec!["--extra".to_owned()]
+            };
 
+            let command_line = instance.command_line(&ctx, &test_list, None, &extra_args);
+            let expected = [&["/fake/binary"], leading_args, &libtest_args, &[last_arg]].concat();
+            assert_eq!(command_line, expected);
+
+            let mut command =
+                instance.make_command(&ctx, &test_list, None, &extra_args, &Interceptor::None);
+            let (_, dylib_path) = command
+                .command_mut()
+                .get_envs()
+                .find(|(name, _)| *name == dylib_path_envvar())
+                .expect("the dynamic library path is set");
+            let dylib_path = dylib_path.expect("the dynamic library path has a value");
             assert_eq!(
-                instance.command_line(&ctx, &test_list, None, &extra_args),
-                case.expected,
-                "{}",
-                case.description
+                std::env::split_paths(dylib_path).collect::<Vec<_>>(),
+                expected_dylib_paths
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>(),
             );
         }
-    }
-
-    fn with_suite_dylib_path(suite_value: &str) -> RustTestArtifact<'static> {
-        let mut artifact = make_test_artifact("fake-package::suite");
-        artifact
-            .invocation
-            .env
-            .insert(dylib_path_envvar().to_owned(), suite_value.to_owned());
-        artifact
-    }
-
-    fn suite_dylib_path(artifact: &RustTestArtifact<'_>) -> Vec<PathBuf> {
-        let value = artifact
-            .invocation
-            .env
-            .get(dylib_path_envvar())
-            .expect("the suite's value is kept");
-        std::env::split_paths(value).collect()
-    }
-
-    #[test]
-    fn suite_dylib_path_goes_after_the_build_directories() {
-        let build_dirs = [
-            Utf8PathBuf::from("/rustc/lib"),
-            Utf8PathBuf::from("/build/deps"),
-        ];
-        let suite_value = std::env::join_paths(["/suite/a", "/suite/b"])
-            .expect("the test's own paths join")
-            .into_string()
-            .expect("the joined path is UTF-8");
-        let artifact = with_suite_dylib_path(&suite_value).prepend_build_dylib_paths(&build_dirs);
-
-        assert_eq!(
-            suite_dylib_path(&artifact),
-            [
-                PathBuf::from("/rustc/lib"),
-                PathBuf::from("/build/deps"),
-                PathBuf::from("/suite/a"),
-                PathBuf::from("/suite/b"),
-            ],
-            "the build's directories load first, then every component of the suite's own"
-        );
-    }
-
-    #[test]
-    fn a_suite_without_a_dylib_path_is_left_alone() {
-        let artifact = make_test_artifact("fake-package::suite")
-            .prepend_build_dylib_paths(&[Utf8PathBuf::from("/rustc/lib")]);
-        assert!(artifact.invocation.env.is_empty());
     }
 
     #[test]
@@ -3571,7 +3090,7 @@ mod tests {
                     kind: RustTestBinaryKind::LIB,
                     non_test_binaries: BTreeSet::new(),
                     build_platform: BuildPlatform::Target,
-                    invocation: TestBinaryInvocation::empty(),
+                    invocation: TestBinaryInvocation::default(),
                 },
                 test_cases: vec![
                     UnfilteredTestCase {

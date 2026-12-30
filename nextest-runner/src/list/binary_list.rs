@@ -86,10 +86,7 @@ impl BinaryList {
                 kind: bin.kind,
                 id: bin.binary_id,
                 build_platform: bin.build_platform,
-                // Not carried in the summary format; see
-                // `TestBinaryInvocation::warn_if_unrepresentable`, which is what
-                // keeps a non-empty one from being written out unnoticed.
-                invocation: TestBinaryInvocation::empty(),
+                invocation: TestBinaryInvocation::default(), // Not stored in summary.
             })
             .collect();
         Ok(Self {
@@ -392,8 +389,7 @@ impl<'g> BinaryListBuildState<'g> {
                     name,
                     id,
                     build_platform: platform,
-                    // Cargo binaries are invoked directly.
-                    invocation: TestBinaryInvocation::empty(),
+                    invocation: TestBinaryInvocation::default(),
                 });
             } else if artifact
                 .target
@@ -737,7 +733,7 @@ mod tests {
         list::{
             BuildScriptInfo, SerializableFormat,
             test_helpers::{
-                PACKAGE_GRAPH_FIXTURE, PACKAGE_METADATA_ID, WORKSPACE_PACKAGE_ID, package_info,
+                PACKAGE_GRAPH_FIXTURE, PACKAGE_METADATA_ID, WORKSPACE_PACKAGE_ID, package_metadata,
             },
         },
         platform::{HostPlatform, PlatformLibdir, TargetPlatform},
@@ -759,7 +755,7 @@ mod tests {
             kind: RustTestBinaryKind::LIB,
             name: "fake-binary".to_owned(),
             build_platform: BuildPlatform::Target,
-            invocation: TestBinaryInvocation::empty(),
+            invocation: TestBinaryInvocation::default(),
         };
         let fake_macro_test = RustTestBinary {
             id: "fake-macro::proc-macro/fake-macro".into(),
@@ -769,7 +765,7 @@ mod tests {
             kind: RustTestBinaryKind::PROC_MACRO,
             name: "fake-macro".to_owned(),
             build_platform: BuildPlatform::Host,
-            invocation: TestBinaryInvocation::empty(),
+            invocation: TestBinaryInvocation::default(),
         };
 
         let fake_triple = TargetTriple {
@@ -979,7 +975,7 @@ mod tests {
             },
             target: None,
         };
-        let package = package_info();
+        let package = package_metadata();
         // The fixture sets build_directory separately from target_directory, so
         // an artifact resolved against the wrong root fails to produce a base
         // output directory.
@@ -989,7 +985,7 @@ mod tests {
             .expect("fixture sets build_directory")
             .join("debug/deps/metadata_helper-test");
         let compiler_artifact = artifact_json(
-            &package.name,
+            package.name(),
             &["lib"],
             std::slice::from_ref(&artifact_path),
             Some(&artifact_path),
@@ -1461,14 +1457,18 @@ mod tests {
         executable: Option<&Utf8Path>,
         test_target: TestTarget,
     ) -> serde_json::Value {
-        let package = package_info();
-        let src_path = package.manifest_dir.join("src/lib.rs");
+        let package = package_metadata();
+        let src_path = package
+            .manifest_path()
+            .parent()
+            .expect("manifest path has a parent")
+            .join("src/lib.rs");
         let is_test = test_target.as_bool();
 
         json!({
             "reason": "compiler-artifact",
             "package_id": PACKAGE_METADATA_ID,
-            "manifest_path": package.manifest_dir.join("Cargo.toml"),
+            "manifest_path": package.manifest_path(),
             "target": {
                 "name": name,
                 "kind": kind,

@@ -23,7 +23,8 @@
 //!   how `buck2-nextest` derives them from Buck2 labels. Its `manifest_dir`
 //!   is the directory the package's tests run in.
 //! * [`TestBinaryInvocation`], per binary, for launchers that need extra
-//!   leading arguments or environment variables.
+//!   leading arguments or environment variables, and for binaries whose tests
+//!   are already known.
 //! * A workspace root, and [`BuildPlatforms`] for the host and target.
 //!
 //! # What the pipeline provides
@@ -41,9 +42,7 @@
 //! 3. [`parse_filtersets`] compiles filterset inputs against the profile's
 //!    known test groups, reporting every bad one at once.
 //! 4. [`TestSession::build`] executes the binaries to enumerate their tests,
-//!    producing a [`TestList`] to write out (for listing) or run. A build
-//!    system that already knows each binary's tests can use
-//!    [`TestSession::build_with_known_tests`], which skips executing them.
+//!    producing a [`TestList`] to write out (for listing) or run.
 //! 5. [`TestSession::build_runner`] and [`run_to_completion`] execute the
 //!    tests, showing every event to the frontend's observer and reporter.
 //! 6. [`final_outcome`] maps the finished run to the canonical exit-code
@@ -68,9 +67,8 @@
 //!     PackageInfo, ParseContext, PathMapper, ReporterBuilder, ReporterOutput, RunIgnored,
 //!     RustBinaryId, RustBuildMeta, RustTestBinary, RustTestBinaryKind, SessionContext,
 //!     SessionInputs, ShowProgress, ShowTerminalProgress, SignalHandlerKind, StructuredReporter,
-//!     TestBinaryInvocation, TestFilter, TestFilterPatterns, TestListOptions, TestRunnerBuilder,
-//!     TestSession, ThemeCharacters, final_outcome, force_or_new_run_id, load_config,
-//!     run_to_completion,
+//!     TestBinaryInvocation, TestFilter, TestListOptions, TestRunnerBuilder, TestSession,
+//!     ThemeCharacters, final_outcome, force_or_new_run_id, load_config, run_to_completion,
 //! };
 //! use semver::Version;
 //! use std::sync::Arc;
@@ -98,7 +96,7 @@
 //!         kind: RustTestBinaryKind::TEST,
 //!         name: "my-test".to_owned(),
 //!         build_platform: BuildPlatform::Target,
-//!         invocation: TestBinaryInvocation::empty(),
+//!         invocation: TestBinaryInvocation::default(),
 //!     }],
 //! });
 //!
@@ -110,12 +108,7 @@
 //!     .apply_build_platforms(&binary_list.rust_build_meta.build_platforms);
 //!
 //! // Build the test list.
-//! let filter = TestFilter::new(
-//!     NextestRunMode::Test,
-//!     RunIgnored::Default,
-//!     TestFilterPatterns::default(),
-//!     Vec::new(),
-//! )?;
+//! let filter = TestFilter::default_set(NextestRunMode::Test, RunIgnored::Default);
 //! let ctx = SessionContext::simple(force_or_new_run_id(), Version::new(0, 1, 0));
 //! let session = TestSession::build(
 //!     &ctx,
@@ -182,7 +175,7 @@ pub use context::SessionContext;
 pub use filter::parse_filtersets;
 pub use guppy::PackageId;
 pub use iddqd::IdOrdMap;
-pub use input::{KnownTestListOptions, SessionInputs, TestListOptions};
+pub use input::{SessionInputs, TestListOptions};
 pub use nextest_filtering::{Filterset, FiltersetKind, KnownGroups, ParseContext};
 pub use nextest_metadata::{
     BuildPlatform, FilterMatch, MismatchReason, NextestExitCode, PlatformLibdirUnavailable,

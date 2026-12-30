@@ -2,16 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Package metadata required to list and run a test binary.
-//!
-//! Nextest's list and run phases need a small amount of information about the
-//! package a test binary belongs to: an identity to key overrides and build
-//! script outputs off, and the values behind the `CARGO_PKG_*` environment
-//! variables that `cargo test` sets for every test process.
-//!
-//! Cargo-based callers derive this from a [`PackageMetadata`] obtained from a
-//! `guppy::graph::PackageGraph`. Orchestrators for other build systems have no
-//! package graph, so this type is the seam: it carries exactly the fields the
-//! list and run phases consume, and nothing more.
 
 use camino::Utf8PathBuf;
 use guppy::{
@@ -20,7 +10,6 @@ use guppy::{
 };
 use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use semver::Version;
-use std::collections::BTreeSet;
 
 /// Information about the package a test binary belongs to.
 ///
@@ -100,25 +89,10 @@ impl PackageInfo {
         }
     }
 
-    /// Builds a map of `PackageInfo` for the given package IDs.
-    ///
-    /// This is the bridge Cargo-based callers use to satisfy
-    /// [`RustTestArtifact::from_binary_list`](crate::list::RustTestArtifact::from_binary_list),
-    /// which only looks up the packages its binaries belong to: a workspace's
-    /// test binaries typically name a small fraction of the packages in its
-    /// graph.
-    ///
-    /// A package ID that is not in the graph is left out, and reported by
-    /// `from_binary_list` against the binary that named it.
-    pub fn map_from_package_ids<'a>(
-        graph: &PackageGraph,
-        package_ids: impl IntoIterator<Item = &'a str>,
-    ) -> IdOrdMap<Self> {
-        package_ids
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|id| graph.metadata(&PackageId::new(id)).ok())
+    /// Creates a map of every package in a Cargo package graph.
+    pub fn map_from_graph(graph: &PackageGraph) -> IdOrdMap<Self> {
+        graph
+            .packages()
             .map(|package| Self::from_package_metadata(&package))
             .collect()
     }
@@ -137,87 +111,30 @@ impl IdOrdItem for PackageInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::list::test_helpers::{PACKAGE_GRAPH_FIXTURE, PACKAGE_METADATA_ID};
+    use crate::list::test_helpers::PACKAGE_GRAPH_FIXTURE;
 
     /// Every field must be carried over from the graph. The `CARGO_PKG_*`
     /// environment variables tests observe are derived from these, so a
     /// dropped field is a silent behavior change.
     #[test]
-    fn from_package_metadata_preserves_fields() {
+    fn map_from_graph_preserves_packages_and_fields() {
+        let map = PackageInfo::map_from_graph(&PACKAGE_GRAPH_FIXTURE);
+        assert_eq!(map.len(), PACKAGE_GRAPH_FIXTURE.package_count());
+
         for package in PACKAGE_GRAPH_FIXTURE.packages() {
-            let info = PackageInfo::from_package_metadata(&package);
+            let info = map.get(package.id()).expect("package is present");
+            let manifest_dir = package.manifest_path().parent();
 
-            assert_eq!(&info.id, package.id(), "id matches");
-            assert_eq!(info.name, package.name(), "name matches");
-            assert_eq!(&info.version, package.version(), "version matches");
-            assert_eq!(info.authors, package.authors(), "authors match");
-            assert_eq!(
-                info.description.as_deref(),
-                package.description(),
-                "description matches"
-            );
-            assert_eq!(
-                info.homepage.as_deref(),
-                package.homepage(),
-                "homepage matches"
-            );
-            assert_eq!(
-                info.license.as_deref(),
-                package.license(),
-                "license matches"
-            );
-            assert_eq!(
-                info.license_file.as_deref(),
-                package.license_file(),
-                "license file matches"
-            );
-            assert_eq!(
-                info.repository.as_deref(),
-                package.repository(),
-                "repository matches"
-            );
-            assert_eq!(
-                info.minimum_rust_version.as_ref(),
-                package.rust_version(),
-                "minimum rust version matches"
-            );
-            assert_eq!(
-                Some(info.manifest_dir.as_path()),
-                package.manifest_path().parent(),
-                "manifest directory matches"
-            );
+            assert_eq!(info.name, package.name());
+            assert_eq!(&info.version, package.version());
+            assert_eq!(info.authors, package.authors());
+            assert_eq!(info.description.as_deref(), package.description());
+            assert_eq!(info.homepage.as_deref(), package.homepage());
+            assert_eq!(info.license.as_deref(), package.license());
+            assert_eq!(info.license_file.as_deref(), package.license_file());
+            assert_eq!(info.repository.as_deref(), package.repository());
+            assert_eq!(info.minimum_rust_version.as_ref(), package.rust_version());
+            assert_eq!(Some(info.manifest_dir.as_path()), manifest_dir);
         }
-    }
-
-    /// The map must cover exactly the packages the binaries name, however many
-    /// binaries share one, and must not carry the rest of the graph along.
-    #[test]
-    fn map_from_package_ids_covers_named_packages_only() {
-        let map = PackageInfo::map_from_package_ids(
-            &PACKAGE_GRAPH_FIXTURE,
-            [PACKAGE_METADATA_ID, PACKAGE_METADATA_ID],
-        );
-
-        assert_eq!(map.len(), 1, "the shared package is present once");
-        assert!(
-            map.get(&PackageId::new(PACKAGE_METADATA_ID)).is_some(),
-            "the named package is present"
-        );
-        assert!(
-            PACKAGE_GRAPH_FIXTURE.package_count() > 1,
-            "the fixture has packages the binary does not name"
-        );
-    }
-
-    /// A package ID the graph does not know is reported by `from_binary_list`
-    /// against the binary that named it, so building the map must not fail.
-    #[test]
-    fn map_from_package_ids_skips_unknown_packages() {
-        let map = PackageInfo::map_from_package_ids(
-            &PACKAGE_GRAPH_FIXTURE,
-            ["not-a-real-package 1.0.0 (path+file:///nowhere)"],
-        );
-
-        assert!(map.is_empty(), "the unknown package is left out");
     }
 }

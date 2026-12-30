@@ -17,7 +17,6 @@ use crate::{
 use clap::Args;
 use nextest_filtering::{FiltersetKind, ParseContext};
 use nextest_runner::{
-    config::elements::TestGroup,
     errors::WriteTestListError,
     pager::PagedOutput,
     reporter::ShowProgress,
@@ -136,7 +135,6 @@ impl App {
                 let build_platforms = &binary_list.rust_build_meta.build_platforms;
                 let profile = profile.apply_build_platforms(build_platforms);
                 let ctx = self.session_context(&version_only_config, build_platforms);
-                let packages = self.base.packages(&binary_list);
 
                 // The precedence for showing progress during listing is CLI ->
                 // env -> resolved config, same as the run path.
@@ -146,7 +144,6 @@ impl App {
                 let session = self.build_test_session(
                     &ctx,
                     &profile,
-                    &packages,
                     binary_list,
                     &test_filter,
                     list_show_progress,
@@ -179,7 +176,7 @@ impl App {
     pub(crate) fn exec_show_test_groups(
         &self,
         show_default: bool,
-        groups: Vec<TestGroup>,
+        groups: Vec<nextest_runner::config::elements::TestGroup>,
     ) -> Result<()> {
         let pcx = ParseContext::new(self.base.graph());
         let (version_only_config, config) = self.base.load_config(&pcx, &BTreeSet::new())?;
@@ -212,7 +209,6 @@ impl App {
 
         let profile = profile.apply_build_platforms(build_platforms);
         let ctx = self.session_context(&version_only_config, build_platforms);
-        let packages = self.base.packages(&binary_list);
 
         let resolved_user_config =
             resolve_user_config(self.base.early_args.user_config_location())?;
@@ -220,7 +216,6 @@ impl App {
         let session = self.build_test_session(
             &ctx,
             &profile,
-            &packages,
             binary_list,
             &test_filter,
             resolved_user_config.ui.show_progress.into(),

@@ -15,6 +15,7 @@ use quick_junit::ReportUuid;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
+    env,
     ffi::{OsStr, OsString},
     fs::File,
     io::{BufRead, BufReader, PipeReader, PipeWriter},
@@ -108,12 +109,9 @@ impl TestCommand {
         };
 
         // Apply Cargo's config.toml env first (workspace-wide), then the test
-        // suite's own env (per-binary, from the build system that described it),
-        // then the wrapper's command.env (per-script). Each is more specific
-        // than the last, so each takes priority over it.
-        //
-        // The variables nextest sets below override all three: they describe the
-        // run itself, and a test binary must not be able to lie about them.
+        // suite's own env (per-binary), then the wrapper's command.env
+        // (per-script). This way the more specific configuration takes
+        // priority.
         lctx.env.apply_env(&mut cmd);
         cmd.envs(suite_env);
         if let Some(env) = env {
@@ -175,12 +173,21 @@ impl TestCommand {
 
         apply_package_env(&mut cmd, package);
 
-        // A suite's own value already has the build's library directories
-        // ahead of it; see `RustTestArtifact::prepend_build_dylib_paths`.
-        let dylib_path = suite_env
-            .get(dylib_path_envvar())
-            .map_or(lctx.dylib_path, OsStr::new);
-        apply_ld_dyld_env(&mut cmd, dylib_path);
+        // A suite's own value stands in for the one nextest inherited, but the
+        // build's directories must still come first for libstd to be found.
+        let suite_dylib_path = suite_env.get(dylib_path_envvar()).map(|value| {
+            let build_paths = lctx.rust_build_meta.dylib_paths().into_iter();
+            env::join_paths(
+                build_paths
+                    .map(Utf8PathBuf::into_std_path_buf)
+                    .chain(env::split_paths(value)),
+            )
+            .expect("build paths were already joined, and split paths can be rejoined")
+        });
+        apply_ld_dyld_env(
+            &mut cmd,
+            suite_dylib_path.as_deref().unwrap_or(lctx.dylib_path),
+        );
 
         // Expose paths to non-test binaries at runtime so that relocated paths
         // work.
@@ -361,45 +368,35 @@ where
 }
 
 fn apply_package_env(cmd: &mut std::process::Command, package: &PackageInfo) {
+    let version = &package.version;
+    let license_file = package.license_file.as_ref();
+    let rust_version = package.minimum_rust_version.as_ref();
+
     // These environment variables are set at runtime by cargo test:
     // https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-crates
-    cmd.env("CARGO_PKG_VERSION", package.version.to_string())
-        .env("CARGO_PKG_VERSION_MAJOR", package.version.major.to_string())
-        .env("CARGO_PKG_VERSION_MINOR", package.version.minor.to_string())
-        .env("CARGO_PKG_VERSION_PATCH", package.version.patch.to_string())
-        .env("CARGO_PKG_VERSION_PRE", package.version.pre.to_string())
+    cmd.env("CARGO_PKG_VERSION", version.to_string())
+        .env("CARGO_PKG_VERSION_MAJOR", version.major.to_string())
+        .env("CARGO_PKG_VERSION_MINOR", version.minor.to_string())
+        .env("CARGO_PKG_VERSION_PATCH", version.patch.to_string())
+        .env("CARGO_PKG_VERSION_PRE", version.pre.to_string())
         .env("CARGO_PKG_AUTHORS", package.authors.join(":"))
         .env("CARGO_PKG_NAME", &package.name)
         .env(
-            "CARGO_PKG_DESCRIPTION",
-            package.description.as_deref().unwrap_or_default(),
-        )
-        .env(
-            "CARGO_PKG_HOMEPAGE",
-            package.homepage.as_deref().unwrap_or_default(),
-        )
-        .env(
-            "CARGO_PKG_LICENSE",
-            package.license.as_deref().unwrap_or_default(),
-        )
-        .env(
             "CARGO_PKG_LICENSE_FILE",
-            package
-                .license_file
-                .as_deref()
-                .unwrap_or_else(|| "".as_ref()),
-        )
-        .env(
-            "CARGO_PKG_REPOSITORY",
-            package.repository.as_deref().unwrap_or_default(),
+            license_file.map_or("", |path| path.as_str()),
         )
         .env(
             "CARGO_PKG_RUST_VERSION",
-            package
-                .minimum_rust_version
-                .as_ref()
-                .map_or(String::new(), |v| v.to_string()),
+            rust_version.map_or(String::new(), |v| v.to_string()),
         );
+    for (name, value) in [
+        ("CARGO_PKG_DESCRIPTION", &package.description),
+        ("CARGO_PKG_HOMEPAGE", &package.homepage),
+        ("CARGO_PKG_LICENSE", &package.license),
+        ("CARGO_PKG_REPOSITORY", &package.repository),
+    ] {
+        cmd.env(name, value.as_deref().unwrap_or_default());
+    }
 }
 
 /// Applies environment variables spcified by the build script via `cargo::rustc-env`
