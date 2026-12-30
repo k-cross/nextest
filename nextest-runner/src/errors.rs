@@ -31,7 +31,7 @@ use eazip::CompressionMethod;
 use etcetera::HomeDirError;
 use itertools::{Either, Itertools};
 use nextest_filtering::errors::FiltersetParseErrors;
-use nextest_metadata::{RustBinaryId, TestCaseName};
+use nextest_metadata::{NextestExitCode, RustBinaryId, TestCaseName};
 use owo_colors::{OwoColorize, Style};
 use quick_junit::ReportUuid;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ use std::{
     process::ExitStatus,
     sync::Arc,
 };
+use swrite::{SWrite, swriteln};
 use tar::EntryType;
 use target_spec_miette::IntoMietteDiagnostic;
 use thiserror::Error;
@@ -135,6 +136,163 @@ impl ConfigParseError {
     pub fn kind(&self) -> &ConfigParseErrorKind {
         &self.kind
     }
+
+    /// Returns the process exit code for this configuration error.
+    pub fn exit_code(&self) -> i32 {
+        match &self.kind {
+            ConfigParseErrorKind::ExperimentalFeaturesNotEnabled { .. } => {
+                NextestExitCode::EXPERIMENTAL_FEATURE_NOT_ENABLED
+            }
+            _ => NextestExitCode::SETUP_ERROR,
+        }
+    }
+
+    /// Returns the details to show the user, or `None` if the error's header and
+    /// source chain already describe it in full.
+    pub fn describe(&self, styles: ConfigStyles) -> Option<Vec<ConfigErrorSection>> {
+        fn join_styled<T: fmt::Display>(
+            items: impl IntoIterator<Item = T>,
+            style: Style,
+        ) -> String {
+            items
+                .into_iter()
+                .map(|item| item.style(style).to_string())
+                .join(", ")
+        }
+
+        let bold = styles.bold;
+        let file = self.display_file(styles);
+        let header = match &self.kind {
+            ConfigParseErrorKind::CompileErrors(errors) => {
+                let sections = errors.iter().map(|error| {
+                    let section = |name: &str| format!("profile.{}.{name}", error.profile_name);
+                    let indexed = |name: &str, index: usize| {
+                        format!(
+                            "{} at index {}",
+                            section(name).style(bold),
+                            index.style(bold)
+                        )
+                    };
+                    let section_str = match error.section {
+                        ConfigCompileSection::DefaultFilter => {
+                            section("default-filter").style(bold).to_string()
+                        }
+                        ConfigCompileSection::Override(index) => indexed("overrides", index),
+                        ConfigCompileSection::Script(index) => indexed("scripts", index),
+                    };
+                    ConfigErrorSection {
+                        header: format!("for config file {file}, failed to parse {section_str}"),
+                        reports: error.kind.reports().collect(),
+                    }
+                });
+                return Some(sections.collect());
+            }
+            ConfigParseErrorKind::UnknownTestGroups {
+                errors,
+                known_groups,
+            } => {
+                let mut header = format!(
+                    "for config file {file}, unknown test groups defined (known groups: {}):\n",
+                    join_styled(known_groups, bold),
+                );
+                for error in errors {
+                    swriteln!(
+                        header,
+                        " - group `{}` in overrides for profile `{}`",
+                        error.name.style(bold),
+                        error.profile_name.style(bold),
+                    );
+                }
+                header
+            }
+            ConfigParseErrorKind::ProfileScriptErrors {
+                errors,
+                known_scripts,
+            } => {
+                let ProfileScriptErrors {
+                    unknown_scripts,
+                    wrong_script_types,
+                    list_scripts_using_run_filters,
+                } = &**errors;
+
+                let mut header = format!(
+                    "for config file {file}, errors encountered parsing [[profile.*.scripts]]\n",
+                );
+
+                if !unknown_scripts.is_empty() {
+                    swriteln!(
+                        header,
+                        "- unknown scripts specified (known scripts: {}):",
+                        join_styled(known_scripts, bold),
+                    );
+                    for error in unknown_scripts {
+                        swriteln!(
+                            header,
+                            "  - script `{}` specified within profile `{}`",
+                            error.name.style(bold),
+                            error.profile_name.style(bold),
+                        );
+                    }
+                }
+
+                if !wrong_script_types.is_empty() {
+                    swriteln!(header, "- scripts specified with incorrect type:");
+                    for error in wrong_script_types {
+                        swriteln!(
+                            header,
+                            "  - script `{}` specified within profile `{}` as {}, \
+                             but is actually {}",
+                            error.name.style(bold),
+                            error.profile_name.style(bold),
+                            error.attempted.style(bold),
+                            error.actual.style(bold),
+                        );
+                    }
+                }
+
+                if !list_scripts_using_run_filters.is_empty() {
+                    swriteln!(
+                        header,
+                        "- list-wrapper scripts specified using filters \
+                         only available at runtime:",
+                    );
+                    for error in list_scripts_using_run_filters {
+                        swriteln!(
+                            header,
+                            "  - script `{}` specified within profile `{}` uses runtime {}: {}",
+                            error.name.style(bold),
+                            error.profile_name.style(bold),
+                            plural::filters_str(error.filters.len()),
+                            join_styled(&error.filters, bold),
+                        );
+                    }
+                }
+                header
+            }
+            ConfigParseErrorKind::UnknownExperimentalFeatures { unknown, known } => format!(
+                "for config file {file}, unknown experimental features defined: \
+                 {} (known features: {}):",
+                join_styled(unknown, bold),
+                join_styled(known, bold),
+            ),
+            _ => return None,
+        };
+
+        Some(vec![ConfigErrorSection {
+            header,
+            reports: Vec::new(),
+        }])
+    }
+}
+
+/// Part of a [`ConfigParseError`], as returned by [`ConfigParseError::describe`].
+#[derive(Debug)]
+pub struct ConfigErrorSection {
+    /// What went wrong, and where.
+    pub header: String,
+
+    /// Diagnostics to show beneath the header.
+    pub reports: Vec<miette::Report>,
 }
 
 struct DisplayConfigFile<'a> {
@@ -1360,6 +1518,15 @@ pub enum FromMessagesError {
     /// An error occurred while querying the package graph.
     #[error("error querying package graph")]
     PackageGraph(#[source] guppy::Error),
+
+    /// A test binary referred to a package that wasn't in the package map.
+    #[error("no package info found for package ID `{package_id}` (binary `{binary_id}`)")]
+    PackageInfoNotFound {
+        /// The package ID that wasn't found.
+        package_id: String,
+        /// The binary that referred to the missing package.
+        binary_id: RustBinaryId,
+    },
 
     /// A target in the package graph was missing `kind` information.
     #[error("missing kind for target {binary_name} in package {package_name}")]
@@ -3368,17 +3535,6 @@ mod self_update_errors {
         /// An error occurred while writing to a temporary archive.
         #[error("error writing to temporary archive at `{archive_path}`")]
         TempArchiveWrite {
-            /// The archive path for which there was an error.
-            archive_path: Utf8PathBuf,
-
-            /// The error that occurred.
-            #[source]
-            error: std::io::Error,
-        },
-
-        /// An error occurred while reading from a temporary archive.
-        #[error("error reading from temporary archive at `{archive_path}`")]
-        TempArchiveRead {
             /// The archive path for which there was an error.
             archive_path: Utf8PathBuf,
 

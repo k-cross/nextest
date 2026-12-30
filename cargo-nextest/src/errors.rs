@@ -29,7 +29,6 @@ use owo_colors::OwoColorize;
 use quick_junit::ReportUuid;
 use semver::Version;
 use std::{error::Error, io, process::ExitStatus, string::FromUtf8Error};
-use swrite::{SWrite, swrite, swriteln};
 use thiserror::Error;
 use tracing::{Level, error, info, warn};
 
@@ -639,15 +638,7 @@ impl ExpectedError {
             | Self::DebugExtractReadError { .. }
             | Self::DebugExtractRecordingError { .. }
             | Self::CargoMessageFormatError { .. } => NextestExitCode::SETUP_ERROR,
-            Self::ConfigParseError { err } => {
-                // Experimental features not being enabled are their own error.
-                match err.kind() {
-                    ConfigParseErrorKind::ExperimentalFeaturesNotEnabled { .. } => {
-                        NextestExitCode::EXPERIMENTAL_FEATURE_NOT_ENABLED
-                    }
-                    _ => NextestExitCode::SETUP_ERROR,
-                }
-            }
+            Self::ConfigParseError { err } => err.exit_code(),
             Self::RequiredVersionNotMet { .. } => NextestExitCode::REQUIRED_VERSION_NOT_MET,
             #[cfg(feature = "self-update")]
             Self::DialoguerError { .. } | Self::UpdateVersionParseError { .. } => NextestExitCode::SETUP_ERROR,
@@ -808,171 +799,21 @@ impl ExpectedError {
                 error!("{}", err);
                 err.source()
             }
-            Self::ConfigParseError { err } => {
-                match err.kind() {
-                    ConfigParseErrorKind::CompileErrors(errors) => {
-                        // Compile errors are printed out using miette.
-                        for compile_error in errors {
-                            let section_str = match &compile_error.section {
-                                ConfigCompileSection::DefaultFilter => {
-                                    format!("profile.{}.default-filter", compile_error.profile_name)
-                                        .style(styles.bold)
-                                        .to_string()
-                                }
-                                ConfigCompileSection::Override(index) => {
-                                    let overrides =
-                                        format!("profile.{}.overrides", compile_error.profile_name);
-                                    format!(
-                                        "{} at index {}",
-                                        overrides.style(styles.bold),
-                                        index.style(styles.bold)
-                                    )
-                                }
-                                ConfigCompileSection::Script(index) => {
-                                    let scripts =
-                                        format!("profile.{}.scripts", compile_error.profile_name);
-                                    format!(
-                                        "{} at index {}",
-                                        scripts.style(styles.bold),
-                                        index.style(styles.bold)
-                                    )
-                                }
-                            };
-                            error!(
-                                "for config file {}, failed to parse {}",
-                                err.display_file(styles.config_styles),
-                                section_str,
-                            );
-                            for report in compile_error.kind.reports() {
-                                error!(target: "cargo_nextest::no_heading", "{report:?}");
-                            }
+            Self::ConfigParseError { err } => match err.describe(styles.config_styles) {
+                Some(sections) => {
+                    for section in sections {
+                        error!("{}", section.header);
+                        for report in section.reports {
+                            error!(target: "cargo_nextest::no_heading", "{report:?}");
                         }
-                        None
                     }
-                    ConfigParseErrorKind::UnknownTestGroups {
-                        errors,
-                        known_groups,
-                    } => {
-                        let known_groups_str = known_groups
-                            .iter()
-                            .map(|group_name| group_name.style(styles.bold))
-                            .join(", ");
-                        let mut errors_str = String::new();
-                        for error in errors {
-                            swriteln!(
-                                errors_str,
-                                " - group `{}` in overrides for profile `{}`",
-                                error.name.style(styles.bold),
-                                error.profile_name.style(styles.bold)
-                            );
-                        }
-
-                        error!(
-                            "for config file {}, unknown test groups defined \
-                            (known groups: {known_groups_str}):\n{errors_str}",
-                            err.display_file(styles.config_styles),
-                        );
-                        None
-                    }
-                    ConfigParseErrorKind::ProfileScriptErrors {
-                        errors,
-                        known_scripts,
-                    } => {
-                        let ProfileScriptErrors {
-                            unknown_scripts,
-                            wrong_script_types,
-                            list_scripts_using_run_filters,
-                        } = &**errors;
-
-                        let mut errors_str: String = format!(
-                            "for config file {}, errors encountered parsing [[profile.*.scripts]]\n",
-                            err.display_file(styles.config_styles),
-                        );
-
-                        if !unknown_scripts.is_empty() {
-                            let known_scripts_str = known_scripts
-                                .iter()
-                                .map(|group_name| group_name.style(styles.bold))
-                                .join(", ");
-                            swriteln!(
-                                errors_str,
-                                "- unknown scripts specified (known scripts: {known_scripts_str}):",
-                            );
-                            for error in unknown_scripts {
-                                swrite!(
-                                    errors_str,
-                                    "  - script `{}` specified within profile `{}`\n",
-                                    error.name.style(styles.bold),
-                                    error.profile_name.style(styles.bold)
-                                );
-                            }
-                        }
-
-                        if !wrong_script_types.is_empty() {
-                            swriteln!(errors_str, "- scripts specified with incorrect type:");
-                            for error in wrong_script_types {
-                                swrite!(
-                                    errors_str,
-                                    "  - script `{}` specified within profile `{}` as {}, \
-                                     but is actually {}\n",
-                                    error.name.style(styles.bold),
-                                    error.profile_name.style(styles.bold),
-                                    error.attempted.style(styles.bold),
-                                    error.actual.style(styles.bold)
-                                );
-                            }
-                        }
-
-                        if !list_scripts_using_run_filters.is_empty() {
-                            swriteln!(
-                                errors_str,
-                                "- list-wrapper scripts specified using filters \
-                                 only available at runtime:",
-                            );
-                            for error in list_scripts_using_run_filters {
-                                let filters_str = plural::filters_str(error.filters.len());
-                                let filters = error
-                                    .filters
-                                    .iter()
-                                    .map(|f| f.style(styles.bold))
-                                    .join(", ");
-                                swriteln!(
-                                    errors_str,
-                                    "  - script `{}` specified within profile `{}` \
-                                     uses runtime {filters_str}: {filters}",
-                                    error.name.style(styles.bold),
-                                    error.profile_name.style(styles.bold)
-                                );
-                            }
-                        }
-
-                        error!("{errors_str}");
-                        None
-                    }
-                    ConfigParseErrorKind::UnknownExperimentalFeatures { unknown, known } => {
-                        let unknown_str = unknown
-                            .iter()
-                            .map(|feature_name| feature_name.style(styles.bold))
-                            .join(", ");
-                        let known_str = known
-                            .iter()
-                            .map(|feature_name| feature_name.style(styles.bold))
-                            .join(", ");
-
-                        error!(
-                            "for config file {}, unknown experimental features defined: \
-                             {unknown_str} (known features: {known_str}):",
-                            err.display_file(styles.config_styles),
-                        );
-                        None
-                    }
-                    _ => {
-                        // These other errors are printed out normally.
-                        error!("{}", err.display_header(styles.config_styles));
-                        err.source()
-                    }
+                    None
                 }
-            }
+                None => {
+                    error!("{}", err.display_header(styles.config_styles));
+                    err.source()
+                }
+            },
             Self::UserConfigError { err } => {
                 error!("{err}");
                 err.source()

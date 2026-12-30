@@ -1273,3 +1273,54 @@ fn test_group_regex_match() {
         "should have NoGroupMatch error: {err:?}"
     );
 }
+
+mod without_graph {
+    use super::default_known_groups;
+    use nextest_filtering::{
+        Filterset, FiltersetKind, ParseContext,
+        errors::{FiltersetParseErrors, ParseSingleError},
+    };
+
+    fn parse_without_graph(input: &str) -> Result<Filterset, FiltersetParseErrors> {
+        let cx = ParseContext::without_graph();
+        let known_groups = default_known_groups();
+        Filterset::parse(input.to_owned(), &cx, FiltersetKind::Test, &known_groups)
+    }
+
+    /// These resolve against Cargo package metadata, so they must be reported
+    /// rather than silently matching nothing.
+    #[test]
+    fn package_graph_predicates_are_rejected() {
+        for input in [
+            "package(crate_a)",
+            "deps(crate_a)",
+            "rdeps(crate_a)",
+            "test(foo) + (package(crate_a) & kind(lib))",
+        ] {
+            let errors = parse_without_graph(input).expect_err("a package graph is needed");
+            assert!(
+                matches!(
+                    errors.errors[..],
+                    [ParseSingleError::PackageGraphUnavailable(_)]
+                ),
+                "for `{input}`, expected one PackageGraphUnavailable, got {errors:?}"
+            );
+        }
+    }
+
+    /// In particular, `binary()` and `binary_id()` must not be rejected just
+    /// because no names are known.
+    #[test]
+    fn other_predicates_compile() {
+        for input in [
+            "test(foo) & !kind(test)",
+            "binary(my-binary)",
+            "binary_id(my-crate::my-binary)",
+            "platform(host)",
+            "all() - none()",
+        ] {
+            parse_without_graph(input)
+                .unwrap_or_else(|errors| panic!("`{input}` should compile: {errors:?}"));
+        }
+    }
+}

@@ -1,0 +1,140 @@
+// Copyright (c) The nextest Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Package metadata required to list and run a test binary.
+
+use camino::Utf8PathBuf;
+use guppy::{
+    PackageId,
+    graph::{PackageGraph, PackageMetadata},
+};
+use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
+use semver::Version;
+
+/// Information about the package a test binary belongs to.
+///
+/// Cargo-based callers derive this from a package graph. Build systems without
+/// one construct it with [`Self::new`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageInfo {
+    /// This is the package ID from `cargo metadata`. It is used to
+    /// key build script output directories and to evaluate `package()`
+    /// filtersets, and is otherwise opaque to nextest.
+    pub id: PackageId,
+    /// The name of the package (`CARGO_PKG_NAME`).
+    pub name: String,
+    /// The version of the package (`CARGO_PKG_VERSION` and friends).
+    pub version: Version,
+    /// The authors of the package (`CARGO_PKG_AUTHORS`).
+    pub authors: Vec<String>,
+    /// The description of the package (`CARGO_PKG_DESCRIPTION`).
+    pub description: Option<String>,
+    /// The homepage of the package (`CARGO_PKG_HOMEPAGE`).
+    pub homepage: Option<String>,
+    /// The license of the package (`CARGO_PKG_LICENSE`).
+    pub license: Option<String>,
+    /// The path to the package's license file (`CARGO_PKG_LICENSE_FILE`).
+    pub license_file: Option<Utf8PathBuf>,
+    /// The repository of the package (`CARGO_PKG_REPOSITORY`).
+    pub repository: Option<String>,
+    /// The minimum supported Rust version (`CARGO_PKG_RUST_VERSION`).
+    pub minimum_rust_version: Option<Version>,
+    /// The directory containing the package's manifest.
+    ///
+    /// Tests run in this directory, and see it as `CARGO_MANIFEST_DIR`.
+    pub manifest_dir: Utf8PathBuf,
+}
+
+impl PackageInfo {
+    /// Creates a `PackageInfo` with none of the optional metadata set.
+    pub fn new(id: PackageId, name: String, version: Version, manifest_dir: Utf8PathBuf) -> Self {
+        Self {
+            id,
+            name,
+            version,
+            authors: Vec::new(),
+            description: None,
+            homepage: None,
+            license: None,
+            license_file: None,
+            repository: None,
+            minimum_rust_version: None,
+            manifest_dir,
+        }
+    }
+
+    /// Creates a `PackageInfo` from Cargo package metadata.
+    pub fn from_package_metadata(package: &PackageMetadata<'_>) -> Self {
+        Self {
+            id: package.id().clone(),
+            name: package.name().to_owned(),
+            version: package.version().clone(),
+            authors: package.authors().to_vec(),
+            description: package.description().map(ToOwned::to_owned),
+            homepage: package.homepage().map(ToOwned::to_owned),
+            license: package.license().map(ToOwned::to_owned),
+            license_file: package.license_file().map(ToOwned::to_owned),
+            repository: package.repository().map(ToOwned::to_owned),
+            minimum_rust_version: package.rust_version().cloned(),
+            manifest_dir: package
+                .manifest_path()
+                .parent()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "manifest path {} doesn't have a parent",
+                        package.manifest_path()
+                    )
+                })
+                .to_owned(),
+        }
+    }
+
+    /// Creates a map of every package in a Cargo package graph.
+    pub fn map_from_graph(graph: &PackageGraph) -> IdOrdMap<Self> {
+        graph
+            .packages()
+            .map(|package| Self::from_package_metadata(&package))
+            .collect()
+    }
+}
+
+impl IdOrdItem for PackageInfo {
+    type Key<'a> = &'a PackageId;
+
+    fn key(&self) -> Self::Key<'_> {
+        &self.id
+    }
+
+    id_upcast!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::list::test_helpers::PACKAGE_GRAPH_FIXTURE;
+
+    /// Every field must be carried over from the graph. The `CARGO_PKG_*`
+    /// environment variables tests observe are derived from these, so a
+    /// dropped field is a silent behavior change.
+    #[test]
+    fn map_from_graph_preserves_packages_and_fields() {
+        let map = PackageInfo::map_from_graph(&PACKAGE_GRAPH_FIXTURE);
+        assert_eq!(map.len(), PACKAGE_GRAPH_FIXTURE.package_count());
+
+        for package in PACKAGE_GRAPH_FIXTURE.packages() {
+            let info = map.get(package.id()).expect("package is present");
+            let manifest_dir = package.manifest_path().parent();
+
+            assert_eq!(info.name, package.name());
+            assert_eq!(&info.version, package.version());
+            assert_eq!(info.authors, package.authors());
+            assert_eq!(info.description.as_deref(), package.description());
+            assert_eq!(info.homepage.as_deref(), package.homepage());
+            assert_eq!(info.license.as_deref(), package.license());
+            assert_eq!(info.license_file.as_deref(), package.license_file());
+            assert_eq!(info.repository.as_deref(), package.repository());
+            assert_eq!(info.minimum_rust_version.as_ref(), package.rust_version());
+            assert_eq!(Some(info.manifest_dir.as_path()), manifest_dir);
+        }
+    }
+}

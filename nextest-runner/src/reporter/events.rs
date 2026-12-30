@@ -2416,7 +2416,8 @@ pub enum CancelReason {
 }
 
 impl CancelReason {
-    pub(crate) fn to_static_str(self) -> &'static str {
+    /// Returns a description of the reason, such as "test failure".
+    pub fn to_static_str(self) -> &'static str {
         match self {
             CancelReason::SetupScriptFailure => "setup script failure",
             CancelReason::TestFailure => "test failure",

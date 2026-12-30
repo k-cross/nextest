@@ -79,6 +79,7 @@ pub(super) struct ExecutorContext<'a> {
     // command-line.
     force_flaky_result: Option<FlakyResult>,
     interceptor: Interceptor,
+    reserve_stdout: bool,
     version_env_vars: VersionEnvVars,
 }
 
@@ -95,6 +96,7 @@ impl<'a> ExecutorContext<'a> {
         force_retries: Option<RetryPolicy>,
         force_flaky_result: Option<FlakyResult>,
         interceptor: Interceptor,
+        reserve_stdout: bool,
         version_env_vars: VersionEnvVars,
     ) -> Self {
         Self {
@@ -108,6 +110,7 @@ impl<'a> ExecutorContext<'a> {
             force_retries,
             force_flaky_result,
             interceptor,
+            reserve_stdout,
             version_env_vars,
         }
     }
@@ -441,7 +444,7 @@ impl<'a> ExecutorContext<'a> {
         let capture = self.capture_strategy != CaptureStrategy::None;
         let (mut child, env_path) = cmd
             .spawn(
-                capture && script.config.capture_stdout,
+                capture && (script.config.capture_stdout || self.reserve_stdout),
                 capture && script.config.capture_stderr,
             )
             .map_err(|error| ChildStartError::Spawn(Arc::new(error)))?;

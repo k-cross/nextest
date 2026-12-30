@@ -7,6 +7,7 @@ use crate::errors::CargoMessageFormatError;
 use clap::ValueEnum;
 use nextest_metadata::BuildPlatform;
 use nextest_runner::reporter::{FinalStatusLevel, ShowProgress, StatusLevel, TestOutputDisplay};
+use nextest_session::NoTestsBehavior;
 use std::collections::HashSet;
 
 /// Platform filter options.
@@ -127,6 +128,17 @@ pub(crate) enum NoTestsBehaviorOpt {
     /// Produce an error message and exit with code 4.
     #[clap(alias = "error")]
     Fail,
+}
+
+impl NoTestsBehaviorOpt {
+    pub(crate) fn to_no_tests_behavior(self) -> NoTestsBehavior {
+        match self {
+            Self::Auto => NoTestsBehavior::Auto,
+            Self::Pass => NoTestsBehavior::Pass,
+            Self::Warn => NoTestsBehavior::Warn,
+            Self::Fail => NoTestsBehavior::Fail,
+        }
+    }
 }
 
 /// Test output display options.

@@ -38,7 +38,8 @@ pub struct BuildPlatforms {
 impl BuildPlatforms {
     /// Creates a new `BuildPlatforms` with no libdirs or targets.
     ///
-    /// Used for testing.
+    /// Used for testing, and by build systems other than Cargo. Test binaries
+    /// that link libstd dynamically need `host.libdir` to be set afterwards.
     pub fn new_with_no_target() -> Result<Self, HostPlatformDetectError> {
         Ok(Self {
             host: HostPlatform {
@@ -451,6 +452,11 @@ impl PlatformLibdir {
             Ok(path) => Self::Available(path),
             Err(error) => Self::Unavailable(error),
         }
+    }
+
+    /// Returns true if test binaries don't need the libdir.
+    pub(crate) fn is_not_needed(&self) -> bool {
+        matches!(self, Self::Unavailable(reason) if *reason == PlatformLibdirUnavailable::NOT_NEEDED)
     }
 
     /// Constructs a new `PlatformLibdir` from a `PlatformLibdirUnavailable`.

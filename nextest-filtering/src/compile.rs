@@ -12,8 +12,7 @@ use guppy::{
 };
 use miette::SourceSpan;
 use recursion::CollapsibleExt;
-use smol_str::SmolStr;
-use std::collections::HashSet;
+use std::{borrow::Borrow, collections::HashSet, hash::Hash};
 
 pub(crate) fn compile(
     expr: &ParsedExpr,
@@ -32,9 +31,14 @@ pub(crate) fn compile(
         return Err(errors);
     }
 
-    let cx_cache = cx.make_cache();
-    let mut cache = cx.graph().new_depends_cache();
-    let expr = compile_expr(expr, cx_cache, known_groups, &mut cache, &mut errors);
+    let mut graph = cx
+        .graph()
+        .zip(cx.make_cache())
+        .map(|(graph, cx_cache)| GraphCache {
+            cx_cache,
+            depends_cache: graph.new_depends_cache(),
+        });
+    let expr = compile_expr(expr, graph.as_mut(), known_groups, &mut errors);
 
     if errors.is_empty() {
         Ok(expr)
@@ -165,38 +169,81 @@ fn rdependencies_packages(
     set
 }
 
+/// What package and binary predicates resolve against, when a package graph is
+/// available.
+struct GraphCache<'a, 'g> {
+    cx_cache: &'a ParseContextCache<'g>,
+    depends_cache: DependsCache<'g>,
+}
+
+fn package_leaf(
+    graph: Option<&mut GraphCache<'_, '_>>,
+    span: SourceSpan,
+    errors: &mut Vec<ParseSingleError>,
+    resolve: impl FnOnce(&mut GraphCache<'_, '_>) -> HashSet<PackageId>,
+) -> FiltersetLeaf {
+    let packages = match graph {
+        Some(graph) => expect_non_empty_packages(resolve(graph), span, errors),
+        None => {
+            errors.push(ParseSingleError::PackageGraphUnavailable(span));
+            HashSet::new()
+        }
+    };
+    FiltersetLeaf::Packages(packages)
+}
+
 fn compile_set_def(
     set: &ParsedLeaf,
-    cx_cache: &ParseContextCache<'_>,
+    graph: Option<&mut GraphCache<'_, '_>>,
     known_groups: &KnownGroups,
-    cache: &mut DependsCache<'_>,
     errors: &mut Vec<ParseSingleError>,
 ) -> FiltersetLeaf {
     match set {
-        ParsedLeaf::Package(matcher, span) => FiltersetLeaf::Packages(expect_non_empty_packages(
-            matching_packages(matcher, &cx_cache.workspace_packages),
-            *span,
-            errors,
-        )),
-        ParsedLeaf::Deps(matcher, span) => FiltersetLeaf::Packages(expect_non_empty_packages(
-            dependencies_packages(matcher, &cx_cache.workspace_packages, cache),
-            *span,
-            errors,
-        )),
-        ParsedLeaf::Rdeps(matcher, span) => FiltersetLeaf::Packages(expect_non_empty_packages(
-            rdependencies_packages(matcher, &cx_cache.workspace_packages, cache),
-            *span,
-            errors,
-        )),
+        // `package()`, `deps()`, and `rdeps()` resolve against Cargo package
+        // metadata. Without a package graph there is nothing to resolve them
+        // to, so report that rather than silently matching no packages.
+        ParsedLeaf::Package(matcher, span) => package_leaf(graph, *span, errors, |graph| {
+            matching_packages(matcher, &graph.cx_cache.workspace_packages)
+        }),
+        ParsedLeaf::Deps(matcher, span) => package_leaf(graph, *span, errors, |graph| {
+            dependencies_packages(
+                matcher,
+                &graph.cx_cache.workspace_packages,
+                &mut graph.depends_cache,
+            )
+        }),
+        ParsedLeaf::Rdeps(matcher, span) => package_leaf(graph, *span, errors, |graph| {
+            rdependencies_packages(
+                matcher,
+                &graph.cx_cache.workspace_packages,
+                &mut graph.depends_cache,
+            )
+        }),
         ParsedLeaf::Kind(matcher, span) => FiltersetLeaf::Kind(matcher.clone(), *span),
-        ParsedLeaf::Binary(matcher, span) => FiltersetLeaf::Binary(
-            expect_non_empty_binary_names(matcher, &cx_cache.binary_names, *span, errors),
-            *span,
-        ),
-        ParsedLeaf::BinaryId(matcher, span) => FiltersetLeaf::BinaryId(
-            expect_non_empty_binary_ids(matcher, &cx_cache.binary_ids, *span, errors),
-            *span,
-        ),
+        // Without a graph no binary names are known, so skip the "didn't
+        // match" check rather than rejecting every name.
+        ParsedLeaf::Binary(matcher, span) => {
+            if let Some(graph) = graph {
+                check_non_empty_names(
+                    matcher,
+                    &graph.cx_cache.binary_names,
+                    || ParseSingleError::NoBinaryNameMatch(*span),
+                    errors,
+                );
+            }
+            FiltersetLeaf::Binary(matcher.clone(), *span)
+        }
+        ParsedLeaf::BinaryId(matcher, span) => {
+            if let Some(graph) = graph {
+                check_non_empty_names(
+                    matcher,
+                    &graph.cx_cache.binary_ids,
+                    || ParseSingleError::NoBinaryIdMatch(*span),
+                    errors,
+                );
+            }
+            FiltersetLeaf::BinaryId(matcher.clone(), *span)
+        }
         ParsedLeaf::Platform(platform, span) => FiltersetLeaf::Platform(*platform, *span),
         ParsedLeaf::Test(matcher, span) => FiltersetLeaf::Test(matcher.clone(), *span),
         ParsedLeaf::Group(matcher, span) => FiltersetLeaf::Group(
@@ -220,48 +267,25 @@ fn expect_non_empty_packages(
     packages
 }
 
-fn expect_non_empty_binary_names(
+fn check_non_empty_names<S>(
     matcher: &NameMatcher,
-    all_binary_names: &HashSet<&str>,
-    span: SourceSpan,
+    all_names: &HashSet<S>,
+    on_empty: impl FnOnce() -> ParseSingleError,
     errors: &mut Vec<ParseSingleError>,
-) -> NameMatcher {
+) where
+    S: Borrow<str> + Eq + Hash,
+{
     let any_matches = match matcher {
-        NameMatcher::Equal { value, .. } => all_binary_names.contains(value.as_str()),
+        NameMatcher::Equal { value, .. } => all_names.contains(value.as_str()),
         _ => {
-            // For anything more complex than equals, iterate over all the binary names.
-            all_binary_names
-                .iter()
-                .any(|binary_name| matcher.is_match(binary_name))
+            // For anything more complex than equals, iterate over all candidate names.
+            all_names.iter().any(|name| matcher.is_match(name.borrow()))
         }
     };
 
     if !any_matches {
-        errors.push(ParseSingleError::NoBinaryNameMatch(span));
+        errors.push(on_empty());
     }
-    matcher.clone()
-}
-
-fn expect_non_empty_binary_ids(
-    matcher: &NameMatcher,
-    all_binary_ids: &HashSet<SmolStr>,
-    span: SourceSpan,
-    errors: &mut Vec<ParseSingleError>,
-) -> NameMatcher {
-    let any_matches = match matcher {
-        NameMatcher::Equal { value, .. } => all_binary_ids.contains(value.as_str()),
-        _ => {
-            // For anything more complex than equals, iterate over all the binary IDs.
-            all_binary_ids
-                .iter()
-                .any(|binary_id| matcher.is_match(binary_id))
-        }
-    };
-
-    if !any_matches {
-        errors.push(ParseSingleError::NoBinaryIdMatch(span));
-    }
-    matcher.clone()
 }
 
 fn expect_known_group(
@@ -278,15 +302,19 @@ fn expect_known_group(
 
 fn compile_expr(
     expr: &ParsedExpr,
-    cx_cache: &ParseContextCache<'_>,
+    mut graph: Option<&mut GraphCache<'_, '_>>,
     known_groups: &KnownGroups,
-    cache: &mut DependsCache<'_>,
     errors: &mut Vec<ParseSingleError>,
 ) -> CompiledExpr {
     use crate::expression::ExprFrame::*;
 
     Wrapped(expr).collapse_frames(|layer: ExprFrame<&ParsedLeaf, CompiledExpr>| match layer {
-        Set(set) => CompiledExpr::Set(compile_set_def(set, cx_cache, known_groups, cache, errors)),
+        Set(set) => CompiledExpr::Set(compile_set_def(
+            set,
+            graph.as_deref_mut(),
+            known_groups,
+            errors,
+        )),
         Not(expr) => CompiledExpr::Not(Box::new(expr)),
         Union(expr_1, expr_2) => CompiledExpr::Union(Box::new(expr_1), Box::new(expr_2)),
         Intersection(expr_1, expr_2) => {

@@ -37,18 +37,25 @@ pub(super) fn package_metadata() -> PackageMetadata<'static> {
         .expect("package ID is valid")
 }
 
+pub(super) fn package_info() -> &'static PackageInfo {
+    static PACKAGE_INFO: LazyLock<PackageInfo> =
+        LazyLock::new(|| PackageInfo::from_package_metadata(&package_metadata()));
+    &PACKAGE_INFO
+}
+
 /// Creates a test artifact with the given binary ID and sensible defaults.
 pub(crate) fn make_test_artifact(binary_id: &str) -> RustTestArtifact<'static> {
     let binary_name = binary_id.rsplit("::").next().unwrap_or(binary_id);
     RustTestArtifact {
         binary_path: format!("/fake/{binary_name}").into(),
         cwd: "/fake/cwd".into(),
-        package: package_metadata(),
+        package: package_info(),
         binary_name: binary_name.to_owned(),
         binary_id: RustBinaryId::new(binary_id),
         kind: RustTestBinaryKind::LIB,
         non_test_binaries: BTreeSet::new(),
         build_platform: BuildPlatform::Target,
+        invocation: TestBinaryInvocation::default(),
     }
 }
 

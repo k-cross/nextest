@@ -17,7 +17,7 @@ use crate::{
     indenter::indented,
     list::{
         BinaryList, ListProgressEvent, ListProgressOptions, ListProgressReporter, OutputFormat,
-        RustBuildMeta, Styles, TestListState,
+        PackageInfo, RustBuildMeta, Styles, TestBinaryInvocation, TestListState,
     },
     partition::{Partitioner, PartitionerBuilder, PartitionerScope},
     reuse_build::PathMapper,
@@ -31,10 +31,7 @@ use crate::{
 use camino::{Utf8Path, Utf8PathBuf};
 use debug_ignore::DebugIgnore;
 use futures::prelude::*;
-use guppy::{
-    PackageId,
-    graph::{PackageGraph, PackageMetadata},
-};
+use guppy::PackageId;
 use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use nextest_filtering::{BinaryQuery, EvalContext, GroupLookup, TestQuery};
 use nextest_metadata::{
@@ -70,7 +67,7 @@ pub struct RustTestArtifact<'g> {
 
     /// Metadata for the package this artifact is a part of. This is used to set the correct
     /// environment variables.
-    pub package: PackageMetadata<'g>,
+    pub package: &'g PackageInfo,
 
     /// The path to the binary artifact.
     pub binary_path: Utf8PathBuf,
@@ -89,12 +86,17 @@ pub struct RustTestArtifact<'g> {
 
     /// The platform for which this test artifact was built.
     pub build_platform: BuildPlatform,
+
+    /// Extra details for invoking this binary.
+    pub invocation: TestBinaryInvocation,
 }
 
 impl<'g> RustTestArtifact<'g> {
     /// Constructs a list of test binaries from the list of built binaries.
+    ///
+    /// `packages` must contain every package that `binary_list` refers to.
     pub fn from_binary_list(
-        graph: &'g PackageGraph,
+        packages: &'g IdOrdMap<PackageInfo>,
         binary_list: Arc<BinaryList>,
         rust_build_meta: &RustBuildMeta<TestListState>,
         path_mapper: &PathMapper,
@@ -109,25 +111,16 @@ impl<'g> RustTestArtifact<'g> {
 
             // Look up the executable by package ID.
             let package_id = PackageId::new(binary.package_id.clone());
-            let package = graph
-                .metadata(&package_id)
-                .map_err(FromMessagesError::PackageGraph)?;
-
-            // Tests are run in the directory containing Cargo.toml
-            let cwd = package
-                .manifest_path()
-                .parent()
-                .unwrap_or_else(|| {
-                    panic!(
-                        "manifest path {} doesn't have a parent",
-                        package.manifest_path()
-                    )
-                })
-                .to_path_buf();
+            let package = packages.get(&package_id).ok_or_else(|| {
+                FromMessagesError::PackageInfoNotFound {
+                    package_id: binary.package_id.clone(),
+                    binary_id: binary.id.clone(),
+                }
+            })?;
 
             // Test binaries live under the build directory (never uplifted).
             let binary_path = path_mapper.map_build_path(binary.path.clone());
-            let cwd = path_mapper.map_cwd(cwd);
+            let cwd = path_mapper.map_cwd(package.manifest_dir.clone());
 
             // Non-test binaries are only exposed to integration tests and benchmarks.
             let non_test_binaries = if binary.kind == RustTestBinaryKind::TEST
@@ -161,6 +154,7 @@ impl<'g> RustTestArtifact<'g> {
                 cwd,
                 non_test_binaries,
                 build_platform: binary.build_platform,
+                invocation: binary.invocation.clone(),
             })
         }
 
@@ -170,7 +164,7 @@ impl<'g> RustTestArtifact<'g> {
     /// Returns a [`BinaryQuery`] corresponding to this test artifact.
     pub fn to_binary_query(&self) -> BinaryQuery<'_> {
         BinaryQuery {
-            package_id: self.package.id(),
+            package_id: &self.package.id,
             binary_id: &self.binary_id,
             kind: &self.kind,
             binary_name: &self.binary_name,
@@ -191,6 +185,7 @@ impl<'g> RustTestArtifact<'g> {
             non_test_binaries,
             cwd,
             build_platform,
+            invocation,
         } = self;
 
         RustTestSuite {
@@ -202,6 +197,7 @@ impl<'g> RustTestArtifact<'g> {
             non_test_binaries,
             cwd,
             build_platform,
+            invocation,
             status,
         }
     }
@@ -312,6 +308,12 @@ impl<'g> TestList<'g> {
                     let binary_match = filter.filter_binary_match(&binary_query, &ecx, bound);
                     match binary_match {
                         FilterBinaryMatch::Definite | FilterBinaryMatch::Possible => {
+                            if let Some(test_cases) = test_binary.invocation.known_tests.clone() {
+                                return Ok(ParsedTestBinary::Listed {
+                                    artifact: test_binary,
+                                    test_cases,
+                                });
+                            }
                             debug!(
                                 "executing test binary to obtain test list \
                             (match result is {binary_match:?}): {}",
@@ -470,16 +472,14 @@ impl<'g> TestList<'g> {
     /// executing test binaries. The reconstructed TestList provides the
     /// data needed for display through the reporter infrastructure.
     pub fn from_summary(
-        graph: &'g PackageGraph,
+        packages: &'g IdOrdMap<PackageInfo>,
+        workspace_root: Utf8PathBuf,
         summary: &TestListSummary,
         mode: NextestRunMode,
     ) -> Result<Self, TestListFromSummaryError> {
         // Build RustBuildMeta from summary.
         let rust_build_meta = RustBuildMeta::from_summary(summary.rust_build_meta.clone())
             .map_err(TestListFromSummaryError::RustBuildMeta)?;
-
-        // Get the workspace root from the graph.
-        let workspace_root = graph.workspace().root().to_path_buf();
 
         // Construct an empty environment map - we don't need it for replay.
         let env = EnvironmentMap::empty();
@@ -492,9 +492,9 @@ impl<'g> TestList<'g> {
         let mut test_count = 0;
 
         for (binary_id, suite_summary) in &summary.rust_suites {
-            // Look up the package in the graph by package_id.
+            // Look up the package by package_id.
             let package_id = PackageId::new(suite_summary.binary.package_id.clone());
-            let package = graph.metadata(&package_id).map_err(|_| {
+            let package = packages.get(&package_id).ok_or_else(|| {
                 TestListFromSummaryError::PackageNotFound {
                     name: suite_summary.package_name.clone(),
                     package_id: suite_summary.binary.package_id.clone(),
@@ -538,6 +538,7 @@ impl<'g> TestList<'g> {
                 non_test_binaries: BTreeSet::new(), // Not stored in summary.
                 cwd: suite_summary.cwd.clone(),
                 build_platform: suite_summary.binary.build_platform,
+                invocation: TestBinaryInvocation::default(), // Not stored in summary.
                 status,
             };
 
@@ -661,11 +662,14 @@ impl<'g> TestList<'g> {
             .iter()
             .map(|test_suite| {
                 let (status, test_cases) = test_suite.status.to_summary();
+                test_suite
+                    .invocation
+                    .warn_if_unrepresentable(&test_suite.binary_id);
                 let testsuite = RustTestSuiteSummary {
-                    package_name: test_suite.package.name().to_owned(),
+                    package_name: test_suite.package.name.clone(),
                     binary: RustTestBinarySummary {
                         binary_name: test_suite.binary_name.clone(),
-                        package_id: test_suite.package.id().repr().to_owned(),
+                        package_id: test_suite.package.id.repr().to_owned(),
                         kind: test_suite.kind.clone(),
                         binary_path: test_suite.binary_path.clone(),
                         binary_id: test_suite.binary_id.clone(),
@@ -801,7 +805,7 @@ impl<'g> TestList<'g> {
         let mut test_cases = Vec::new();
 
         for (test_name, kind) in Self::parse(&test_binary.binary_id, non_ignored.as_ref())? {
-            test_cases.push(ParsedTestCase {
+            test_cases.push(UnfilteredTestCase {
                 name: TestCaseName::new(test_name),
                 kind,
                 ignored: false,
@@ -813,7 +817,7 @@ impl<'g> TestList<'g> {
             // * just ignored tests if --ignored is passed in
             // * all tests, both ignored and non-ignored, if --ignored is not passed in
             // Adding ignored tests after non-ignored ones makes everything resolve correctly.
-            test_cases.push(ParsedTestCase {
+            test_cases.push(UnfilteredTestCase {
                 name: TestCaseName::new(test_name),
                 kind,
                 ignored: true,
@@ -1315,7 +1319,7 @@ pub struct RustTestSuite<'g> {
     pub binary_path: Utf8PathBuf,
 
     /// Package metadata.
-    pub package: PackageMetadata<'g>,
+    pub package: &'g PackageInfo,
 
     /// The unique binary name defined in `Cargo.toml` or inferred by the filename.
     pub binary_name: String,
@@ -1333,6 +1337,9 @@ pub struct RustTestSuite<'g> {
     /// Non-test binaries corresponding to this test suite (name, path).
     pub non_test_binaries: BTreeSet<(String, Utf8PathBuf)>,
 
+    /// Extra details for invoking this binary.
+    pub invocation: TestBinaryInvocation,
+
     /// Test suite status and test case names.
     pub status: RustTestSuiteStatus,
 }
@@ -1341,7 +1348,7 @@ impl<'g> RustTestSuite<'g> {
     /// Returns a binary query for this suite.
     pub fn to_binary_query(&self) -> BinaryQuery<'_> {
         BinaryQuery {
-            package_id: self.package.id(),
+            package_id: &self.package.id,
             binary_id: &self.binary_id,
             kind: &self.kind,
             binary_name: &self.binary_name,
@@ -1402,7 +1409,7 @@ impl RustTestArtifact<'_> {
             lctx.workspace_root,
             &lctx.rust_build_meta.target_directory,
         );
-        cli.push(self.binary_path.as_str());
+        cli.push_binary(&self.binary_path, &self.invocation);
 
         cli.extend(["--list", "--format", "terse"]);
         if ignored {
@@ -1417,8 +1424,9 @@ impl RustTestArtifact<'_> {
                 .into_owned(),
             &cli.args,
             cli.env,
+            &self.invocation.env,
             &self.cwd,
-            &self.package,
+            self.package,
             &self.non_test_binaries,
             &Interceptor::None, // Interceptors are not used during the test list phase.
         );
@@ -1464,13 +1472,13 @@ impl RustTestArtifact<'_> {
 /// This is the intermediate representation between the parsing and filtering
 /// phases of test list construction.
 enum ParsedTestBinary<'g> {
-    /// The binary was executed and its test cases were parsed.
+    /// The binary's test cases are known, usually from executing it.
     Listed {
         /// The original test artifact.
         artifact: RustTestArtifact<'g>,
 
         /// Parsed test cases without filter results.
-        test_cases: Vec<ParsedTestCase>,
+        test_cases: Vec<UnfilteredTestCase>,
     },
 
     /// The binary was skipped during binary-level filtering.
@@ -1483,14 +1491,24 @@ enum ParsedTestBinary<'g> {
     },
 }
 
-/// A test case parsed from binary output, before filtering has been applied.
+/// A test case within a test binary, before filtering has been applied.
 ///
 /// Unlike [`RustTestCaseSummary`], this type has no `filter_match` field
 /// because the filter result has not been computed yet.
-struct ParsedTestCase {
-    name: TestCaseName,
-    kind: RustTestKind,
-    ignored: bool,
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnfilteredTestCase {
+    /// The name of the test case.
+    pub name: TestCaseName,
+
+    /// The kind of test case, as the binary lists it.
+    pub kind: RustTestKind,
+
+    /// Whether the test case is ignored.
+    ///
+    /// Must be accurate even for a test that runs, since an ignored test is
+    /// run with `--ignored`.
+    pub ignored: bool,
 }
 
 /// Serializable information about the status of and test cases within a test suite.
@@ -1624,13 +1642,7 @@ impl<'a> TestInstance<'a> {
     /// Returns the corresponding [`TestQuery`] for this `TestInstance`.
     pub fn to_test_query(&self) -> TestQuery<'a> {
         TestQuery {
-            binary_query: BinaryQuery {
-                package_id: self.suite_info.package.id(),
-                binary_id: &self.suite_info.binary_id,
-                kind: &self.suite_info.kind,
-                binary_name: &self.suite_info.binary_name,
-                platform: convert_build_platform(self.suite_info.build_platform),
-            },
+            binary_query: self.suite_info.to_binary_query(),
             test_name: self.name,
         }
     }
@@ -1666,8 +1678,9 @@ impl<'a> TestInstance<'a> {
                 .into_owned(),
             &cli.args,
             cli.env,
+            &self.suite_info.invocation.env,
             &self.suite_info.cwd,
-            &self.suite_info.package,
+            self.suite_info.package,
             &self.suite_info.non_test_binaries,
             interceptor,
         )
@@ -1702,7 +1715,7 @@ impl<'a> TestInstance<'a> {
             test_list.workspace_root(),
             &test_list.rust_build_meta().target_directory,
         );
-        cli.push(self.suite_info.binary_path.as_str());
+        cli.push_binary(&self.suite_info.binary_path, &self.suite_info.invocation);
 
         cli.extend(["--exact", self.name.as_str(), "--nocapture"]);
         if self.test_info.ignored {
@@ -1728,6 +1741,11 @@ struct TestCommandCli<'a> {
 }
 
 impl<'a> TestCommandCli<'a> {
+    fn push_binary(&mut self, binary_path: &'a Utf8Path, invocation: &'a TestBinaryInvocation) {
+        self.push(binary_path.as_str());
+        self.extend(invocation.leading_args.iter().map(String::as_str));
+    }
+
     fn apply_wrappers(
         &mut self,
         wrapper_script: Option<&'a WrapperScriptConfig>,
@@ -1970,7 +1988,9 @@ mod tests {
         config::scripts::{ScriptCommand, ScriptCommandEnvMap, ScriptCommandRelativeTo},
         list::{
             SerializableFormat,
-            test_helpers::{PACKAGE_GRAPH_FIXTURE, package_metadata},
+            test_helpers::{
+                PACKAGE_GRAPH_FIXTURE, make_test_artifact, package_info, simple_build_meta,
+            },
         },
         platform::{BuildPlatforms, HostPlatform, PlatformLibdir, TargetPlatform},
         target_runner::PlatformRunnerSource,
@@ -2029,12 +2049,13 @@ mod tests {
         let test_binary = RustTestArtifact {
             binary_path: "/fake/binary".into(),
             cwd: fake_cwd.clone(),
-            package: package_metadata(),
+            package: package_info(),
             binary_name: fake_binary_name.clone(),
             binary_id: fake_binary_id.clone(),
             kind: RustTestBinaryKind::LIB,
             non_test_binaries: BTreeSet::new(),
             build_platform: BuildPlatform::Target,
+            invocation: TestBinaryInvocation::default(),
         };
 
         let skipped_binary_name = "skipped-binary".to_owned();
@@ -2042,12 +2063,13 @@ mod tests {
         let skipped_binary = RustTestArtifact {
             binary_path: "/fake/skipped-binary".into(),
             cwd: fake_cwd.clone(),
-            package: package_metadata(),
+            package: package_info(),
             binary_name: skipped_binary_name.clone(),
             binary_id: skipped_binary_id.clone(),
             kind: RustTestBinaryKind::PROC_MACRO,
             non_test_binaries: BTreeSet::new(),
             build_platform: BuildPlatform::Host,
+            invocation: TestBinaryInvocation::default(),
         };
 
         let fake_triple = TargetTriple {
@@ -2154,7 +2176,8 @@ mod tests {
                     },
                     cwd: fake_cwd.clone(),
                     build_platform: BuildPlatform::Target,
-                    package: package_metadata(),
+                    invocation: TestBinaryInvocation::default(),
+                    package: package_info(),
                     binary_name: fake_binary_name,
                     binary_id: fake_binary_id,
                     binary_path: "/fake/binary".into(),
@@ -2167,7 +2190,8 @@ mod tests {
                     },
                     cwd: fake_cwd,
                     build_platform: BuildPlatform::Host,
-                    package: package_metadata(),
+                    invocation: TestBinaryInvocation::default(),
+                    package: package_info(),
                     binary_name: skipped_binary_name,
                     binary_id: skipped_binary_id,
                     binary_path: "/fake/skipped-binary".into(),
@@ -2398,12 +2422,13 @@ mod tests {
         let test_binary = RustTestArtifact {
             binary_path: "/fake/binary".into(),
             cwd: fake_cwd.clone(),
-            package: package_metadata(),
+            package: package_info(),
             binary_name: "overlap-binary".to_owned(),
             binary_id: fake_binary_id.clone(),
             kind: RustTestBinaryKind::LIB,
             non_test_binaries: BTreeSet::new(),
             build_platform: BuildPlatform::Target,
+            invocation: TestBinaryInvocation::default(),
         };
 
         let fake_host_libdir = "/home/fake/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/lib";
@@ -2449,6 +2474,88 @@ mod tests {
                 );
             }
             other => panic!("expected Listed status, got {other:?}"),
+        }
+    }
+
+    /// A suite's leading args go after the binary, with the libtest arguments
+    /// still last. Its own dynamic library path goes after the build's.
+    #[test]
+    fn invocation_applies_to_commands() {
+        let test_list = TestList {
+            rust_build_meta: simple_build_meta(),
+            updated_dylib_path: "/inherited".into(),
+            ..TestList::empty()
+        };
+        let version_env_vars = VersionEnvVars {
+            current_version: semver::Version::new(0, 0, 0),
+            required_version: None,
+            recommended_version: None,
+        };
+        let ctx = TestExecuteContext {
+            run_id: ReportUuid::new_v4(),
+            version_env_vars: &version_env_vars,
+            profile_name: "default",
+            double_spawn: &DoubleSpawnInfo::disabled(),
+            target_runner: &TargetRunner::empty(),
+        };
+        let libtest_args = ["--exact", "tests::foo", "--nocapture"];
+        let suite_paths = std::env::join_paths(["/suite/a", "/suite/b"]).expect("paths are valid");
+        let suite_paths = suite_paths.to_str().expect("paths are UTF-8");
+
+        for (leading_args, dylib_path, ignored, last_arg, expected_dylib_paths) in [
+            (
+                &["--leading", "value"][..],
+                Some(suite_paths),
+                false,
+                "--extra",
+                &["/fake/libdir", "/suite/a", "/suite/b"][..],
+            ),
+            (&[], None, true, "--ignored", &["/inherited"]),
+        ] {
+            let mut artifact = make_test_artifact("fake-package::binary");
+            artifact.invocation.leading_args =
+                leading_args.iter().map(|&arg| arg.to_owned()).collect();
+            artifact.invocation.env = dylib_path
+                .map(|path| (dylib_path_envvar().to_owned(), path.to_owned()))
+                .into_iter()
+                .collect();
+            let suite = artifact.into_test_suite(RustTestSuiteStatus::Listed {
+                test_cases: DebugIgnore(IdOrdMap::new()),
+            });
+            let instance = TestInstance {
+                name: &TestCaseName::new("tests::foo"),
+                suite_info: &suite,
+                test_info: &RustTestCaseSummary {
+                    kind: Some(RustTestKind::TEST),
+                    ignored,
+                    filter_match: FilterMatch::Matches,
+                },
+            };
+            let extra_args = if ignored {
+                vec![]
+            } else {
+                vec!["--extra".to_owned()]
+            };
+
+            let command_line = instance.command_line(&ctx, &test_list, None, &extra_args);
+            let expected = [&["/fake/binary"], leading_args, &libtest_args, &[last_arg]].concat();
+            assert_eq!(command_line, expected);
+
+            let mut command =
+                instance.make_command(&ctx, &test_list, None, &extra_args, &Interceptor::None);
+            let (_, dylib_path) = command
+                .command_mut()
+                .get_envs()
+                .find(|(name, _)| *name == dylib_path_envvar())
+                .expect("the dynamic library path is set");
+            let dylib_path = dylib_path.expect("the dynamic library path has a value");
+            assert_eq!(
+                std::env::split_paths(dylib_path).collect::<Vec<_>>(),
+                expected_dylib_paths
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>(),
+            );
         }
     }
 
@@ -2977,20 +3084,21 @@ mod tests {
                 artifact: RustTestArtifact {
                     binary_path: "/fake/binary".into(),
                     cwd: "/fake/cwd".into(),
-                    package: package_metadata(),
+                    package: package_info(),
                     binary_name: "fake-binary".to_owned(),
                     binary_id: fake_binary_id.clone(),
                     kind: RustTestBinaryKind::LIB,
                     non_test_binaries: BTreeSet::new(),
                     build_platform: BuildPlatform::Target,
+                    invocation: TestBinaryInvocation::default(),
                 },
                 test_cases: vec![
-                    ParsedTestCase {
+                    UnfilteredTestCase {
                         name: TestCaseName::new("serial_test"),
                         kind: RustTestKind::TEST,
                         ignored: false,
                     },
-                    ParsedTestCase {
+                    UnfilteredTestCase {
                         name: TestCaseName::new("parallel_test"),
                         kind: RustTestKind::TEST,
                         ignored: false,

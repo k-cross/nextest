@@ -10,6 +10,8 @@ pub struct ConfigStyles {
     pub path: Style,
     /// Style for the name of the tool that provided a config file.
     pub tool: Style,
+    /// Bold style for emphasized identifiers in error messages.
+    pub bold: Style,
 }
 
 impl ConfigStyles {
@@ -17,5 +19,6 @@ impl ConfigStyles {
     pub fn colorize(&mut self) {
         self.path = Style::new().cyan();
         self.tool = Style::new().bold().yellow();
+        self.bold = Style::new().bold();
     }
 }

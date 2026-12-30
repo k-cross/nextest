@@ -798,6 +798,10 @@ impl PlatformLibdirUnavailable {
     /// present in the archive
     pub const NOT_IN_ARCHIVE: Self = Self::new_const("not-in-archive");
 
+    /// The libdir is unavailable because test binaries don't need it: the build system that produced
+    /// them locates the standard library itself.
+    pub const NOT_NEEDED: Self = Self::new_const("not-needed");
+
     /// Converts a static string into Self.
     pub const fn new_const(reason: &'static str) -> Self {
         Self(Cow::Borrowed(reason))

@@ -474,9 +474,11 @@ impl MuktiUpdateContext<'_> {
         progress_bar.set_prefix(prefix);
 
         let mut downloaded: u64 = 0;
+        let mut hasher = Sha256::new();
         loop {
             let n = {
                 let buf = src.fill_buf().map_err(UpdateError::HttpBody)?;
+                hasher.update(buf);
                 tmp_archive_buf
                     .write_all(buf)
                     .map_err(|error| UpdateError::TempArchiveWrite {
@@ -522,23 +524,9 @@ impl MuktiUpdateContext<'_> {
         std::mem::drop(tmp_archive);
 
         // Verify the checksum of the downloaded file if available.
-        let mut hasher = Sha256::default();
-        // Just read the file into memory for now -- it would be nice to have an
-        // incremental hasher that updates the hash as it's being downloaded,
-        // but it's not critical since our archives are quite small.
-        let mut tmp_archive =
-            fs::File::open(&tmp_archive_path).map_err(|error| UpdateError::TempArchiveRead {
-                archive_path: tmp_archive_path.clone(),
-                error,
-            })?;
-        io::copy(&mut tmp_archive, &mut hasher).map_err(|error| UpdateError::TempArchiveRead {
-            archive_path: tmp_archive_path.clone(),
-            error,
-        })?;
-        let hash = hasher.finalize();
         verify_sha256(
             self.location.checksums.get(&DigestAlgorithm::SHA256),
-            HexArray::new(hash.into()),
+            HexArray::new(hasher.finalize().into()),
         )?;
 
         // Now extract data from this archive.

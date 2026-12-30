@@ -4,7 +4,7 @@
 use crate::{
     errors::{FromMessagesError, RustBuildMetaParseError, WriteTestListError},
     helpers::convert_rel_path_to_forward_slash,
-    list::{BinaryListState, OutputFormat, RustBuildMeta, Styles},
+    list::{BinaryListState, OutputFormat, RustBuildMeta, Styles, TestBinaryInvocation},
     platform::BuildPlatforms,
     write_str::WriteStr,
 };
@@ -39,6 +39,8 @@ pub struct RustTestBinary {
     /// Platform for which this binary was built.
     /// (Proc-macro tests are built for the host.)
     pub build_platform: BuildPlatform,
+    /// Extra details for invoking this binary.
+    pub invocation: TestBinaryInvocation,
 }
 
 /// The list of Rust test binaries built by Cargo.
@@ -84,6 +86,7 @@ impl BinaryList {
                 kind: bin.kind,
                 id: bin.binary_id,
                 build_platform: bin.build_platform,
+                invocation: TestBinaryInvocation::default(), // Not stored in summary.
             })
             .collect();
         Ok(Self {
@@ -139,6 +142,7 @@ impl BinaryList {
                         .strip_prefix(build_directory)
                         .expect("test binary paths must be within the build directory"),
                 );
+                bin.invocation.warn_if_unrepresentable(&bin.id);
                 let summary = RustTestBinarySummary {
                     binary_name: bin.name.clone(),
                     package_id: bin.package_id.clone(),
@@ -161,6 +165,7 @@ impl BinaryList {
         self.rust_binaries
             .iter()
             .map(|bin| {
+                bin.invocation.warn_if_unrepresentable(&bin.id);
                 let summary = RustTestBinarySummary {
                     binary_name: bin.name.clone(),
                     package_id: bin.package_id.clone(),
@@ -384,6 +389,7 @@ impl<'g> BinaryListBuildState<'g> {
                     name,
                     id,
                     build_platform: platform,
+                    invocation: TestBinaryInvocation::default(),
                 });
             } else if artifact
                 .target
@@ -749,6 +755,7 @@ mod tests {
             kind: RustTestBinaryKind::LIB,
             name: "fake-binary".to_owned(),
             build_platform: BuildPlatform::Target,
+            invocation: TestBinaryInvocation::default(),
         };
         let fake_macro_test = RustTestBinary {
             id: "fake-macro::proc-macro/fake-macro".into(),
@@ -758,6 +765,7 @@ mod tests {
             kind: RustTestBinaryKind::PROC_MACRO,
             name: "fake-macro".to_owned(),
             build_platform: BuildPlatform::Host,
+            invocation: TestBinaryInvocation::default(),
         };
 
         let fake_triple = TargetTriple {

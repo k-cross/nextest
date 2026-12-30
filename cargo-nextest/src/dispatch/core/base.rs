@@ -16,6 +16,7 @@ use crate::{
 };
 use camino::Utf8PathBuf;
 use guppy::graph::PackageGraph;
+use iddqd::IdOrdMap;
 use nextest_filtering::ParseContext;
 use nextest_runner::{
     build_scope::BuildScope,
@@ -26,7 +27,7 @@ use nextest_runner::{
     },
     double_spawn::DoubleSpawnInfo,
     errors::ConfigParseError,
-    list::BinaryList,
+    list::{BinaryList, PackageInfo},
     platform::BuildPlatforms,
     record::BuildKind,
     reuse_build::ReuseBuildInfo,
@@ -62,6 +63,7 @@ pub(crate) struct BaseApp {
     pub(crate) cargo_configs: CargoConfigs,
     double_spawn: OnceLock<DoubleSpawnInfo>,
     target_runner: OnceLock<TargetRunner>,
+    packages: OnceLock<IdOrdMap<PackageInfo>>,
 }
 
 impl BaseApp {
@@ -173,6 +175,7 @@ impl BaseApp {
 
             double_spawn: OnceLock::new(),
             target_runner: OnceLock::new(),
+            packages: OnceLock::new(),
         })
     }
 
@@ -457,6 +460,11 @@ impl BaseApp {
     #[inline]
     pub(crate) fn graph(&self) -> &PackageGraph {
         &self.package_graph
+    }
+
+    pub(crate) fn packages(&self) -> &IdOrdMap<PackageInfo> {
+        self.packages
+            .get_or_init(|| PackageInfo::map_from_graph(&self.package_graph))
     }
 
     pub(crate) fn load_profile<'cfg>(
